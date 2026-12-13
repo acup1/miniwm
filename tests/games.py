@@ -50,11 +50,13 @@ with session as wm:
     wm.ctl("tv-key ok")
     launcher = window(moon, 0x134577)
     focused(moon)
+    desk = state()["windows"][0]["slot"]
     launcher.close()
     gap = wait_for(lambda s: not s["windows"])
     assert not gap["tv"]["menu"]
     stream = window("SDL-stream", 0x32C172)
     focused("SDL-stream")
+    assert state()["windows"][0]["slot"] == desk
     assert wm.capture().getpixel((640, 360)) == (50, 193, 114)
     pad(316, 305, 304, 547, 314, 315)
     focused("SDL-stream")
@@ -65,9 +67,13 @@ with session as wm:
     # Transient video surfaces can also disappear while the game stays mapped.
     popup = window("SDL-probe", 0xDF2020)
     focused("SDL-probe")
+    assert {v["slot"] for v in state()["windows"]} == {desk}
+    stream.present(0x20B060)
     popup.close()
     wait_for(lambda s: len(s["windows"]) == 1)
     focused("SDL-stream")
+    stream.present(0x32C172)
+    assert wm.capture().getpixel((640, 360)) == (50, 193, 114)
     stream.close()
     wait_for(lambda s: not s["windows"] and s["tv"]["menu"])
     stream = window("late-stream", 0x32C172)

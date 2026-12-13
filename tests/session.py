@@ -10,6 +10,7 @@ from PIL import Image
 class Session:
     def __init__(self, conf="bind Super+v split right\n", *, tv=False):
         self.tv = tv
+        self.compositor_env = {}
         self.temp = TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.config = self.root / "config"
@@ -24,6 +25,7 @@ class Session:
         if self.tv:
             env.update(XDG_DATA_HOME=str(self.root / "share"), XDG_DATA_DIRS=str(self.root / "other"))
         self.env = dict(env, WAYLAND_DISPLAY="wayland-0")
+        env.update(self.compositor_env)
         self.wm = sp.Popen(["./miniwm", *(["--tv"] if self.tv else []), "--screencopy", "-c", self.config], env=env)
         for _ in range(100):
             if (self.root / "wayland-0.miniwm").exists():

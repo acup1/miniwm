@@ -20,18 +20,51 @@ pub struct Tv {
     pub open: bool,
     pub cursor: usize,
     pub launching: Option<Instant>,
-    // Moonlight may unmap its Qt window and open SDL on another Wayland
-    // connection. Only that process can resume an interrupted transition.
-    pub switching: Option<(i32, Instant)>,
+    pub switching: Option<Handover>,
+    recent: Vec<usize>,
+    sibling_tick: Option<Instant>,
     hits: Vec<(Rect, usize)>,
     numbers: Vec<u8>,
     origins: std::collections::HashMap<usize, u32>,
 }
 
+// A Qt launcher can unmap before its SDL stream opens on another connection.
+pub struct Handover {
+    pid: i32,
+    slot: u32,
+    app: String,
+    game: bool,
+    since: Instant,
+}
+impl Handover {
+    fn accepts(&self, pid: i32, label: &str) -> bool {
+        let age = self.since.elapsed();
+        (self.pid == pid && pid > 0 && age < Duration::from_secs(if self.game { 60 } else { 2 }))
+            || (age < Duration::from_secs(2) && same_app(&self.app, label))
+    }
+}
+fn same_app(a: &str, b: &str) -> bool {
+    !a.is_empty() && a != "-" && a.eq_ignore_ascii_case(b)
+}
+
 impl Tv {
-    pub fn waiting_for_game(&self) -> bool {
+    pub fn remember(&mut self, id: usize) {
+        if self.dedicated && id != 0 && self.recent.last() != Some(&id) {
+            self.recent.retain(|&other| other != id);
+            self.recent.push(id);
+        }
+    }
+
+    pub fn waiting_for_window(&self) -> bool {
+        self.switching.as_ref().is_some_and(|s| {
+            s.since.elapsed() < Duration::from_millis(if s.game { 2000 } else { 180 })
+        })
+    }
+
+    fn waiting_for_game(&self) -> bool {
         self.switching
-            .is_some_and(|(_, start)| start.elapsed() < Duration::from_secs(2))
+            .as_ref()
+            .is_some_and(|s| s.game && s.since.elapsed() < Duration::from_secs(2))
     }
 
     fn game_id(&self, id: &str) -> bool {
@@ -62,42 +95,218 @@ impl App {
             && (tv.waiting_for_game() || self.view(self.focus).is_some_and(|v| v.game))
     }
 
+    pub fn tv_parent(&self, id: usize) -> Option<usize> {
+        let v = self.view(id)?;
+        if v.top.is_null() {
+            return None;
+        }
+        let parent = unsafe { (*v.top).parent };
+        if parent.is_null() {
+            return None;
+        }
+        self.views
+            .iter()
+            .find(|p| p.window() && p.top == parent)
+            .map(|p| p.id)
+    }
+
+    fn tv_owner(&self, id: usize) -> Option<&crate::wm::View> {
+        let v = self.view(id)?;
+        if v.top.is_null() {
+            return None;
+        }
+        if let Some(parent) = self.tv_parent(id) {
+            return self.view(parent);
+        }
+        let label = v.label();
+        let other = |w: &&crate::wm::View| w.id != id && w.window() && !w.top.is_null();
+        self.views
+            .iter()
+            .filter(other)
+            .find(|w| same_app(&w.tv_app, &label) || same_app(&w.label(), &label))
+            .or_else(|| {
+                self.views.iter().filter(other).find(|w| {
+                    v.pid > 0
+                        && w.pid == v.pid
+                        && (label == "-"
+                            || label.is_empty()
+                            || unsafe { (*v.tile.xdg).client == (*w.tile.xdg).client }
+                            || (w.game && label.to_ascii_lowercase().starts_with("sdl")))
+                })
+            })
+    }
+
     pub fn game_window(&self, id: usize) -> bool {
         let tv = &self.ui.tv;
         let Some(v) = self.view(id) else { return false };
         tv.dedicated
             && (tv.game_id(&v.label())
-                || (v.pid > 0
-                    && (self
-                        .views
-                        .iter()
-                        .any(|other| other.game && other.pid == v.pid)
-                        || tv.switching.is_some_and(|(pid, start)| {
-                            pid == v.pid && start.elapsed() < Duration::from_secs(60)
-                        }))))
+                || self.tv_owner(id).is_some_and(|w| w.game)
+                || tv
+                    .switching
+                    .as_ref()
+                    .is_some_and(|s| s.game && s.accepts(v.pid, &v.label())))
+    }
+
+    pub unsafe fn map_window(&mut self, id: usize) {
+        let slot = self.active();
+        let v = self.view(id).unwrap();
+        let label = v.label();
+        let game = self.game_window(id);
+        let full = (*v.top).requested.fullscreen;
+        let tv = &self.ui.tv;
+        let resume = tv.switching.as_ref().filter(|s| s.accepts(v.pid, &label));
+        let owner = tv.dedicated.then(|| self.tv_owner(id)).flatten();
+        let group = owner
+            .map(|w| (w.slot, w.tv_app.clone()))
+            .or_else(|| resume.map(|s| (s.slot, s.app.clone())));
+        // A background app opening a dialog must not switch desktops or
+        // consume a pending launch for an unrelated app.
+        let background = tv.dedicated && owner.is_some_and(|w| w.slot != slot);
+        let returning = resume.is_some();
+        let v = self.view_mut(id).unwrap();
+        v.game = game;
+        v.mapped = true;
+        v.slot = slot;
+        v.maximized = (*v.top).requested.maximized;
+        v.tv_app = label;
+        if let Some((group, name)) = group {
+            v.tv_app = name;
+            if self.desks.locate(group).is_some_and(|(_, n)| n > 9) {
+                // Only dedicated sessions group windows. This also marks
+                // the new view as already isolated on the owner's desk.
+                self.ui.tv.origins.insert(id, slot);
+                self.view_mut(id).unwrap().slot = group;
+            }
+        }
+        if !background {
+            let tv = &mut self.ui.tv;
+            let launched = tv
+                .launching
+                .take()
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+            if returning || launched {
+                tv.open = false;
+            }
+            tv.switching = None;
+            self.select(id);
+            self.full = full;
+        }
+        self.arrange();
     }
 
     pub fn tv_unmap(&mut self, id: usize) {
+        self.ui.tv.recent.retain(|&w| w != id);
+        if self.ui.tv.dedicated {
+            self.ui.tv.origins.remove(&id);
+        }
         if self.focus != id {
             return;
         }
         let mut next = 0;
-        if let Some(v) = self
-            .view(id)
-            .filter(|v| v.game && v.pid > 0 && !self.ui.tv.open)
-        {
-            let pid = v.pid;
+        if let Some(v) = self.view(id).filter(|_| self.ui.tv.dedicated) {
+            let slot = v.slot;
             next = self
-                .views
-                .iter()
-                .rev()
-                .find(|other| other.window() && other.pid == pid)
-                .map_or(0, |other| other.id);
-            if next == 0 {
-                self.ui.tv.switching = Some((pid, Instant::now()));
+                .tv_parent(id)
+                .filter(|&w| self.view(w).is_some_and(|p| p.slot == slot))
+                .or_else(|| self.tv_recent(slot))
+                .unwrap_or(0);
+            if next == 0 && !self.ui.tv.open {
+                self.ui.tv.switching = Some(Handover {
+                    pid: v.pid,
+                    slot,
+                    app: v.tv_app.clone(),
+                    game: v.game,
+                    since: Instant::now(),
+                });
             }
         }
         self.select(next);
+    }
+
+    fn tv_recent(&self, slot: u32) -> Option<usize> {
+        self.ui
+            .tv
+            .recent
+            .iter()
+            .rev()
+            .copied()
+            .find(|&id| self.view(id).is_some_and(|w| w.window() && w.slot == slot))
+            .or_else(|| self.at_slot(slot))
+    }
+
+    // Child first, fullscreen ancestor last. A transient toplevel should
+    // neither replace the video underneath nor inherit its fullscreen size.
+    pub unsafe fn tv_stack(&self, viewport: Rect) -> Vec<(usize, Rect)> {
+        let mut stack = Vec::new();
+        if !self.ui.tv.dedicated || self.ui.tv.open || !self.full {
+            return stack;
+        }
+        let mut id = self.focus;
+        while let Some(parent) = self.tv_parent(id) {
+            let v = self.view(id).unwrap();
+            if (*v.top).requested.fullscreen
+                || self.view(parent).unwrap().slot != v.slot
+                || stack.len() >= self.views.len()
+            {
+                break;
+            }
+            let mut geo = std::mem::zeroed();
+            wlr_xdg_surface_get_geometry(v.tile.xdg, &mut geo);
+            let w = geo.width.max(1).min(viewport.w);
+            let h = geo.height.max(1).min(viewport.h);
+            stack.push((
+                id,
+                Rect::new(
+                    viewport.x + (viewport.w - w) / 2,
+                    viewport.y + (viewport.h - h) / 2,
+                    w,
+                    h,
+                ),
+            ));
+            id = parent;
+        }
+        if !stack.is_empty() {
+            stack.push((id, viewport));
+        }
+        stack
+    }
+
+    // Qt and SDL can share a render loop. A hidden sibling waiting for
+    // wl_surface.frame must not stall the visible window. Only pace this
+    // app's hidden surfaces, never acknowledge a failed visible frame here.
+    pub unsafe fn tick_tv_siblings(&mut self, now: Instant) {
+        let tv = &mut self.ui.tv;
+        if !tv.dedicated
+            || tv.open
+            || self.focus == 0
+            || tv
+                .sibling_tick
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150))
+        {
+            return;
+        }
+        tv.sibling_tick = Some(now);
+        let slot = self.active();
+        unsafe extern "C" fn done(
+            surface: *mut wlr_surface,
+            _: i32,
+            _: i32,
+            data: *mut std::ffi::c_void,
+        ) {
+            wlr_surface_send_frame_done(surface, data.cast());
+        }
+        let mut ts = std::mem::zeroed();
+        clock_gettime(CLOCK_MONOTONIC as _, &mut ts);
+        for v in &self.views {
+            if v.window() && v.slot == slot && !v.tile.visible && !v.top.is_null() {
+                wlr_surface_for_each_surface(
+                    (*v.tile.xdg).surface,
+                    Some(done),
+                    std::ptr::addr_of_mut!(ts).cast(),
+                );
+            }
+        }
     }
 
     pub unsafe fn start_tv_session(&mut self) -> Result<(), String> {
@@ -117,13 +326,14 @@ impl App {
         self.views
             .iter()
             .rev()
-            .find(|v| v.window() && app.matches(&v.label()))
-            .map(|v| Action::FocusView(v.id))
+            .find(|v| v.window() && (app.matches(&v.label()) || app.matches(&v.tv_app)))
+            .map(|v| Action::FocusView(self.tv_recent(v.slot).unwrap_or(v.id)))
             .unwrap_or_else(|| app.action.clone())
     }
     unsafe fn open_tv_app(&mut self, action: Action) -> Result<String, String> {
         self.hide_tv_pointer();
         self.ui.tv.switching = None;
+        self.ui.tv.launching = None;
         self.ui.tv.hold = None;
         self.ui.tv.quick = None;
         if matches!(action, Action::Exec(_) | Action::DesktopFile(_)) {
@@ -297,7 +507,7 @@ impl App {
         cards
     }
     // Desktops 1..9 belong to the desktop UI. Temporary desks above 9 have
-    // one client each. On exit restore the exact slot, even in a nested split.
+    // one app each in a dedicated TV session. Restore original slots on exit.
     pub fn isolate_tv(&mut self) {
         if !self.ui.tv.enabled {
             return;
@@ -306,6 +516,8 @@ impl App {
         if tv.numbers.is_empty() {
             tv.numbers = self.desks.numbers.clone();
         }
+        tv.recent
+            .retain(|id| self.views.iter().any(|v| v.id == *id && v.window()));
         tv.origins
             .retain(|id, _| self.views.iter().any(|v| v.id == *id));
         let d = &mut self.desks;
@@ -334,8 +546,14 @@ impl App {
             .filter(|v| v.window())
             .map(|v| v.slot)
             .collect();
-        d.all
-            .retain(|&(_, n), desk| n <= 9 || live.contains(&desk.active));
+        let reserved = tv
+            .switching
+            .as_ref()
+            .filter(|_| tv.waiting_for_window())
+            .map(|s| s.slot);
+        d.all.retain(|&(_, n), desk| {
+            n <= 9 || live.contains(&desk.active) || reserved == Some(desk.active)
+        });
         for (i, num) in d.numbers.iter_mut().enumerate() {
             let bank = if d.mode == Mode::Shared { 0 } else { i + 1 };
             if *num > 9 && !d.all.contains_key(&(bank, *num)) {

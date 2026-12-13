@@ -23,6 +23,7 @@ pub struct View {
     pub id: usize,
     pub pid: i32,
     pub game: bool,
+    pub tv_app: String,
     pub slot: u32,
     other_slot: Option<u32>,
     pub floating: Option<Rect>,
@@ -167,6 +168,7 @@ impl App {
             id,
             pid,
             game: false,
+            tv_app: String::new(),
             top,
             tile,
             slot,
@@ -283,6 +285,7 @@ impl App {
             self.repeat = None;
             self.full = false
         }
+        self.ui.tv.remember(id);
         self.focus = id;
     }
     fn remove(&mut self, id: usize) {
@@ -447,7 +450,7 @@ impl App {
             self.select(self.at_slot(self.active()).unwrap_or(0))
         }
         if self.ui.tv.enabled && !self.ui.tv.open {
-            if self.focus == 0 && !self.ui.tv.waiting_for_game() {
+            if self.focus == 0 && !self.ui.tv.waiting_for_window() {
                 self.ui.tv.open = true;
             } else if self.focus != 0 {
                 self.full = true;
@@ -458,14 +461,19 @@ impl App {
         } else {
             self.host.outputs[self.desks.output - 1].rect
         };
+        let stack = self.tv_stack(viewport);
         for v in &mut self.views {
             if !v.mapped {
                 continue;
             }
             let focused = self.focus == v.id;
-            let full = focused && self.full;
+            let layer = stack.iter().find(|(id, _)| *id == v.id);
+            let full = stack
+                .last()
+                .map_or(focused && self.full, |(id, _)| *id == v.id);
+            let dialog = layer.is_some() && !full;
             if !v.top.is_null() {
-                let free = floating.contains(&v.id);
+                let free = dialog || floating.contains(&v.id);
                 let mut caps = WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN;
                 if free {
                     caps |= WLR_XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE;
@@ -494,7 +502,9 @@ impl App {
                 }
             }
             let target = rects.get(&v.id).copied();
-            let target = if full {
+            let target = if let Some((_, area)) = layer {
+                Some(*area)
+            } else if full {
                 Some(viewport)
             } else {
                 target.filter(|r| !self.full || !viewport.contains(r.x, r.y))
@@ -503,7 +513,7 @@ impl App {
                 if self.drag.as_ref().is_some_and(|d| d.id == v.id) {
                     v.tile.snap(r);
                 }
-                v.tile.set(r, &self.cfg, focused, full);
+                v.tile.set(r, &self.cfg, focused, full || dialog);
                 if let Some(t) = &mut v.terminal {
                     if !v.tile.delaying_resize() {
                         t.resize(r.inset(v.tile.border), &self.font, focused)
@@ -516,6 +526,10 @@ impl App {
                 v.tile.hide()
             }
         }
+        for (id, _) in stack.iter().rev() {
+            let root = self.view(*id).unwrap().tile.root;
+            wlr_scene_node_raise_to_top(&mut (*root).node);
+        }
         self.host
             .corners
             .set(self.screen.w, self.screen.h, self.cfg.radius, 0);
@@ -524,10 +538,15 @@ impl App {
         self.pointer(0);
     }
     pub unsafe fn update(&mut self) {
+        let now = Instant::now();
+        for output in &self.host.outputs {
+            output.retry_frame(now);
+        }
+        self.tick_tv_siblings(now);
         if self.ui.tv.switching.is_some()
             && self.focus == 0
             && !self.ui.tv.open
-            && !self.ui.tv.waiting_for_game()
+            && !self.ui.tv.waiting_for_window()
         {
             self.arrange();
         }
@@ -959,7 +978,8 @@ impl App {
             .enumerate()
             .map(|(i, o)| {
                 json!({
-                    "number":i+1,"name":o.name,"bounds":rect(o.rect),"desktop":d.numbers[i]
+                    "number":i+1,"name":o.name,"bounds":rect(o.rect),"desktop":d.numbers[i],
+                    "failedCommits":o.failed_commits,"recoveries":o.recoveries
                 })
             })
             .collect();

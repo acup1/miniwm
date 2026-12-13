@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     ffi::{c_void, CStr},
     ptr::null_mut,
+    time::{Duration, Instant},
 };
 
 type Handler = unsafe fn(&mut App, usize, *mut c_void);
@@ -31,6 +32,47 @@ pub struct Output {
     output: *mut wlr_output,
     scene_output: *mut wlr_scene_output,
     pub rect: Rect,
+    retry: Option<(Instant, u8)>,
+    pub failed_commits: u64,
+    pub recoveries: u64,
+}
+impl Output {
+    // A client waiting on wl_surface.frame won't damage the output again.
+    // Drive retries from the event loop, even if the scene is now idle.
+    pub unsafe fn retry_frame(&self, now: Instant) {
+        if self.retry.is_some_and(|(due, _)| now >= due) && (*self.output).enabled {
+            wlr_output_schedule_frame(self.output);
+        }
+    }
+
+    unsafe fn frame(&mut self) {
+        if self.retry.is_some_and(|(due, _)| Instant::now() < due) {
+            return;
+        }
+        let retrying = self.retry.is_some();
+        if retrying {
+            // The failed commit may already have consumed the scene damage.
+            // Recompose the latest buffers once, including scan-out candidates.
+            wlr_damage_ring_add_whole(&mut (*self.scene_output).damage_ring);
+            wlr_output_lock_attach_render(self.output, true);
+        }
+        let committed = wlr_scene_output_commit(self.scene_output, null_mut());
+        if retrying {
+            wlr_output_lock_attach_render(self.output, false);
+        }
+        if !committed {
+            self.failed_commits += 1;
+            let step = self.retry.map_or(0, |(_, n)| (n + 1).min(5));
+            self.retry = Some((Instant::now() + Duration::from_millis(8 << step), step));
+            return;
+        }
+        if self.retry.take().is_some() {
+            self.recoveries += 1;
+        }
+        let mut now = std::mem::zeroed();
+        clock_gettime(CLOCK_MONOTONIC as _, &mut now);
+        wlr_scene_output_send_frame_done(self.scene_output, &mut now);
+    }
 }
 pub struct Host {
     pub display: *mut wl_display,
@@ -263,17 +305,20 @@ unsafe fn new_output(app: &mut App, _: usize, p: *mut c_void) {
         scene_output,
         name,
         rect: Rect::default(),
+        retry: None,
+        failed_commits: 0,
+        recoveries: 0,
     });
     app.desks.add_output(h.outputs.len());
     let tag = p as usize;
     h.watch(&mut (*out).events.frame, tag, |app, id, _| {
-        let Some(o) = app.host.outputs.iter().find(|o| o.output as usize == id) else {
-            return;
-        };
-        let mut now = std::mem::zeroed();
-        if wlr_scene_output_commit(o.scene_output, null_mut()) {
-            clock_gettime(CLOCK_MONOTONIC as _, &mut now);
-            wlr_scene_output_send_frame_done(o.scene_output, &mut now);
+        if let Some(o) = app
+            .host
+            .outputs
+            .iter_mut()
+            .find(|o| o.output as usize == id)
+        {
+            o.frame();
         }
     });
     h.watch(&mut (*out).events.request_state, tag, |app, _, p| {
@@ -306,36 +351,7 @@ unsafe fn new_view(app: &mut App, _: usize, p: *mut c_void) {
     let surface = (*(*top).base).surface;
     let h = &mut app.host;
     h.watch(&mut (*surface).events.map, id, |app, id, _| {
-        let slot = app.active();
-        let game = app.game_window(id);
-        let v = app.view_mut(id).unwrap();
-        v.game = game;
-        v.mapped = true;
-        v.slot = slot;
-        let full = (*v.top).requested.fullscreen;
-        v.maximized = (*v.top).requested.maximized;
-        let pid = v.pid;
-        if app
-            .ui
-            .tv
-            .switching
-            .take()
-            .is_some_and(|(owner, start)| owner == pid && start.elapsed().as_secs() < 60)
-        {
-            app.ui.tv.open = false;
-        }
-        if app
-            .ui
-            .tv
-            .launching
-            .take()
-            .is_some_and(|t| t.elapsed().as_secs() < 60)
-        {
-            app.ui.tv.open = false;
-        }
-        app.select(id);
-        app.full = full;
-        app.arrange();
+        app.map_window(id);
     });
     h.watch(&mut (*surface).events.unmap, id, |app, id, _| {
         let v = app.view_mut(id).unwrap();
@@ -349,12 +365,16 @@ unsafe fn new_view(app: &mut App, _: usize, p: *mut c_void) {
         let top = v.top;
         if (*(*top).base).initial_commit {
             wlr_xdg_toplevel_set_wm_capabilities(top, WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
-            wlr_xdg_toplevel_set_tiled(
-                top,
-                WLR_EDGE_TOP | WLR_EDGE_RIGHT | WLR_EDGE_LEFT | WLR_EDGE_BOTTOM,
-            );
+            let dialog =
+                app.ui.tv.dedicated && app.tv_parent(id).is_some() && !(*top).requested.fullscreen;
+            if !dialog {
+                wlr_xdg_toplevel_set_tiled(
+                    top,
+                    WLR_EDGE_TOP | WLR_EDGE_RIGHT | WLR_EDGE_LEFT | WLR_EDGE_BOTTOM,
+                );
+            }
             let output = app.host.outputs.get(app.desks.output - 1);
-            if let Some(output) = output.filter(|_| app.game_window(id)) {
+            if let Some(output) = output.filter(|_| !dialog && app.game_window(id)) {
                 wlr_xdg_toplevel_set_fullscreen(top, true);
                 wlr_xdg_toplevel_set_size(top, output.rect.w, output.rect.h);
             } else {

@@ -9,6 +9,7 @@
       eachLinux = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
       forSystems = f: eachLinux (system: f nixpkgs.legacyPackages.${system} self.packages.${system}.miniwm);
       testTools = pkgs: [
+        pkgs.stdenv.cc
         pkgs.grim
         pkgs.qrencode
         pkgs.zbar
@@ -54,7 +55,7 @@
           ln -s ${wm}/bin/{miniwm,miniwm-remote} .
           cp -r ${./tests} tests
           sh tests/smoke.sh
-          for test in runtime floating desktops mcp_stdio tv guide settings web remotes games; do
+          for test in runtime floating desktops mcp_stdio tv guide output tv_windows settings web remotes games; do
             python3 tests/$test.py
           done
           touch "$out"
