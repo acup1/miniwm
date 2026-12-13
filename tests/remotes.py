@@ -68,9 +68,24 @@ with Session('tv-app Flower | WAYLAND_DEBUG=client weston-flower 2>"$HOME/waylan
     assert pointer() and not tv()["cursorHidden"]
     events((3,16,1))
     assert pointer() is None and tv()["cursorHidden"]
+    # Select and Start must not take over an app in a dedicated TV session.
+    # B is one Escape press/release on the client seat.
+    events((1,314,1), (1,314,0), (1,315,1), (1,315,0), (1,305,1), (1,305,0))
+    assert not tv()["menu"] and not tv()["quick"]
+    time.sleep(.1)
+    trace = (wm.root / "wayland.log").read_text()
+    keyboard = [l for l in trace.splitlines() if "wl_keyboard" in l and ".key(" in l]
+    assert [l.rsplit(", ", 2)[-2:] for l in keyboard] == [
+        ["106", "1)"], ["106", "0)"], ["1", "1)"], ["1", "0)"]
+    ], keyboard
     events((1,316,1), (3,0,32000))
     assert tv()["quick"] and pointer() is None
-    print("Left stick dead zone, X/Y movement, seat click, D-pad and Guide guard: ok")
+    events((1,305,1))
+    assert not tv()["quick"] and not tv()["menu"]
+    events((1,316,1), *[(1,545,1)] * 4, (1,547,1), (1,304,1), (1,304,0))
+    assert tv()["menu"] and not tv()["quick"]
+    assert len(json.loads(wm.ctl("state"))["windows"]) == 1
+    print("Stick, click, D-pad, Select/Start, B/Escape and Guide > Home without closing: ok")
 
 # Feed a live event stream to distinguish a tap, a sustained hold and a
 # controller unplug. A list reordering must never redirect a pending close.
@@ -107,6 +122,32 @@ with Session("tv-app A | exec sleep 15\ntv-app B | exec sleep 15\n", tv=True) as
     wm.ctl("tv-hold web up")
     assert not tv()["holding"] and tv()["menu"] and len(test_windows()) == 2
     keys("left")
+    # Once closing has begun, letting go must only cancel, including in Guide.
+    for guide in (False, True):
+        if guide:
+            keys("menu down down down down down ok")
+            assert tv()["panel"]["page"] == "Windows"
+        wm.ctl("tv-hold pad down")
+        time.sleep(.42)
+        wm.ctl("tv-hold pad pulse")
+        if not guide:
+            # The animated stroke is concentric with the first icon. In
+            # particular, there is no connecting segment from its label.
+            def progress_pixels():
+                image = wm.capture().crop((90, 150, 220, 280))
+                return [(i % 130 - 65, i // 130 - 66)
+                        for i, pixel in enumerate(image.getdata()) if pixel == (255, 101, 107)]
+
+            points = progress_pixels()
+            assert points and all(54**2 <= x*x + y*y <= 60**2 for x, y in points)
+        wm.ctl("tv-hold pad up")
+        assert tv()["menu"] and tv()["quick"] == guide and len(test_windows()) == 2
+        assert not tv()["holding"]
+        if guide:
+            keys("back back")
+        else:
+            time.sleep(.08)
+            assert not progress_pixels()
     fifo = wm.root / "pad"
     os.mkfifo(fifo)
     with sp.Popen(["./miniwm-remote","input",fifo],env=wm.env) as pad:
@@ -117,14 +158,17 @@ with Session("tv-app A | exec sleep 15\ntv-app B | exec sleep 15\n", tv=True) as
                     break
                 time.sleep(.025)
             assert tv()["holding"]
-            time.sleep(2.4)
+            started = time.monotonic()
+            time.sleep(.95)
             assert len(test_windows())==2 and tv()["menu"]
             for _ in range(60):
                 if len(test_windows())==1:
                     break
                 time.sleep(.03)
+            duration = time.monotonic() - started
+            assert 1.25 < duration < 2.3, duration
             writer.write(struct.pack("@llHHi",0,0,1,304,0))
         assert pad.wait(timeout=3)==0
     assert len(test_windows())==1 and test_windows()[0]["id"]!=selected
     assert tv()["menu"] and not tv()["holding"]
-    print("Stick navigation, OK tap, cancelled hold and 3 s close for the selected window only: ok")
+    print(f"Stick navigation, OK tap, cancelled hold and {duration:.2f} s close for the selected window only: ok")

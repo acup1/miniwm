@@ -1,25 +1,68 @@
 //! Only an entry in Running apps can arm a long press. Pin the window ID so
 //! a client exiting, selection change or lost remote never closes its neighbour.
 use super::*;
-const LIMIT: Duration = Duration::from_secs(3);
+const TAP: Duration = Duration::from_millis(300);
+const LIMIT: Duration = Duration::from_millis(1500);
+#[derive(Clone, Copy)]
+pub(super) enum Indicator {
+    Ring {
+        x: i32,
+        y: i32,
+        radius: f64,
+        width: f64,
+    },
+    Bar(Rect),
+}
+impl Indicator {
+    // Only the small changing region needs a new buffer each frame.
+    unsafe fn draw(self, target: Sprite, progress: f64) {
+        let canvas = match self {
+            Self::Ring {
+                x,
+                y,
+                radius,
+                width,
+            } => {
+                let d = (radius + width / 2.).ceil() as i32;
+                let c = Canvas::new(Rect::new(x - d, y - d, d * 2, d * 2));
+                c.color(0xff656b, 1.);
+                cairo_set_line_width(c.cr, width);
+                cairo_arc(
+                    c.cr,
+                    d as _,
+                    d as _,
+                    radius,
+                    -FRAC_PI_2,
+                    -FRAC_PI_2 + progress * 4. * FRAC_PI_2,
+                );
+                cairo_stroke(c.cr);
+                c
+            }
+            Self::Bar(r) => {
+                let c = Canvas::new(r);
+                c.pill(
+                    0,
+                    0,
+                    (r.w as f64 * progress).round() as _,
+                    r.h,
+                    r.h / 2,
+                    0xbd333e,
+                );
+                c
+            }
+        };
+        canvas.show(target);
+    }
+}
 pub(super) struct Hold {
     source: usize,
     window: usize,
     since: Instant,
     last: Instant,
-    painted: Instant,
-}
-impl Hold {
-    fn progress(&self) -> f64 {
-        (self.since.elapsed().as_secs_f64() / LIMIT.as_secs_f64()).min(1.)
-    }
 }
 impl tv::Tv {
     pub fn holding(&self) -> bool {
         self.hold.is_some()
-    }
-    pub(super) fn progress(&self) -> Option<f64> {
-        self.hold.as_ref().map(Hold::progress)
     }
 }
 impl App {
@@ -49,14 +92,14 @@ impl App {
         let Some(h) = self.ui.tv.hold.take() else {
             return;
         };
-        self.ui.tv.dirty = true;
         if self.hold_target() != Some(h.window) {
             return;
         }
-        if h.since.elapsed() >= LIMIT {
+        let elapsed = h.since.elapsed();
+        if elapsed >= LIMIT {
             self.close_view(h.window);
             self.arrange();
-        } else if activate {
+        } else if activate && elapsed < TAP {
             self.remote("ok")
         }
     }
@@ -72,9 +115,7 @@ impl App {
                         window,
                         since: now,
                         last: now,
-                        painted: now,
                     });
-                    self.ui.tv.dirty = true;
                 }
                 return Ok("held\n".into());
             }
@@ -89,10 +130,7 @@ impl App {
         }
         match phase {
             "up" => self.finish_hold(true),
-            "cancel" => {
-                self.ui.tv.hold = None;
-                self.ui.tv.dirty = true
-            }
+            "cancel" => self.ui.tv.hold = None,
             "pulse" => {
                 let h = self.ui.tv.hold.as_mut().unwrap();
                 h.last = Instant::now();
@@ -104,25 +142,34 @@ impl App {
         }
         Ok("ok\n".into())
     }
-    pub unsafe fn tick_hold(&mut self) -> bool {
+    pub unsafe fn tick_hold(&mut self) {
+        if !self.ui.feedback.is_null() && self.ui.tv.hold.is_none() {
+            wlr_scene_node_set_enabled(&mut (*self.ui.feedback).node, false);
+        }
         let Some(h) = self.ui.tv.hold.as_ref() else {
-            return false;
+            return;
         };
         let native = h.source > 2;
         if self.hold_target() != Some(h.window)
             || (!native && h.last.elapsed() > Duration::from_millis(900))
         {
             self.ui.tv.hold = None;
-            return true;
+            if !self.ui.feedback.is_null() {
+                wlr_scene_node_set_enabled(&mut (*self.ui.feedback).node, false);
+            }
+            return;
         }
-        if native && h.since.elapsed() >= LIMIT {
+        let elapsed = h.since.elapsed();
+        if native && elapsed >= LIMIT {
             self.finish_hold(false);
-            return true;
+            return;
         }
-        if h.painted.elapsed() >= Duration::from_millis(80) {
-            self.ui.tv.hold.as_mut().unwrap().painted = Instant::now();
-            return true;
+        if let Some(indicator) = self.ui.indicator.filter(|_| elapsed >= TAP) {
+            let progress = (elapsed - TAP).as_secs_f64() / (LIMIT - TAP).as_secs_f64();
+            if self.ui.feedback.is_null() {
+                self.ui.feedback = sprite(self.host.overlay);
+            }
+            indicator.draw(self.ui.feedback, progress.min(1.));
         }
-        false
     }
 }

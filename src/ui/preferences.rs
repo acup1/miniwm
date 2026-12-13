@@ -242,6 +242,66 @@ impl Picture {
         cairo_restore(c.cr);
         cairo_surface_destroy(surface);
     }
+    // Keep the centre registered with the scene. Only the curved perimeter
+    // bends sharper samples towards the inside of the panel.
+    pub unsafe fn glass(&mut self, c: &Canvas, panel: Rect, radius: i32, light: bool) -> Self {
+        let Rect { x, y, w, h } = panel;
+        let mut crop = Canvas::new(panel);
+        self.paint(&crop, Rect::new(-x, -y, c.r.w, c.r.h), false);
+        cairo_surface_flush(c.surface);
+        cairo_surface_flush(crop.surface);
+        let r = radius.min(w / 2).min(h / 2).max(1) as f32;
+        let tint = if light {
+            [240., 246., 255.]
+        } else {
+            [13., 20., 33.]
+        };
+        for j in 0..h {
+            let v = j as f32 + 0.5;
+            let dy = v - v.clamp(r, h as f32 - r);
+            for i in 0..w {
+                let u = i as f32 + 0.5;
+                let dx = u - u.clamp(r, w as f32 - r);
+                let distance = (dx * dx + dy * dy).sqrt();
+                let edge = ((distance / r - 0.4) / 0.6).clamp(0., 1.);
+                let pixel = &mut crop.pixels[(j * w + i) as usize];
+                let mut sharp = *pixel;
+                let mut gleam = 0.;
+                if edge > 0. {
+                    let bend = 0.55 * edge * edge;
+                    let sx = (x + i - (dx * bend).round() as i32).clamp(0, c.r.w - 1);
+                    let sy = (y + j - (dy * bend).round() as i32).clamp(0, c.r.h - 1);
+                    sharp = c.pixels[(sy * c.r.w + sx) as usize];
+                    let normal = -(dx * 0.56 + dy * 0.83) / distance;
+                    gleam = (0.32 * normal.max(0.) + 0.16 * (-normal).max(0.)) * edge.powi(5);
+                }
+                let channels = |p: u32| {
+                    [
+                        (p >> 16 & 255) as f32,
+                        (p >> 8 & 255) as f32,
+                        (p & 255) as f32,
+                    ]
+                };
+                let soft = channels(*pixel);
+                let detail = channels(sharp);
+                let luma = (soft[0] + 2. * soft[1] + soft[2]) / (4. * 255.);
+                let opacity = if light {
+                    0.7 - 0.35 * luma
+                } else {
+                    0.22 + 0.5 * luma
+                };
+                let mut out = 0xffu32;
+                for k in 0..3 {
+                    let sample = soft[k] + (detail[k] - soft[k]) * edge * 0.72;
+                    let colour = sample + (tint[k] - sample) * opacity * (1. - edge * 0.6);
+                    out = (out << 8) | (colour + (255. - colour) * gleam).round() as u32;
+                }
+                *pixel = out;
+            }
+        }
+        Self(w, h, std::mem::take(&mut crop.pixels))
+    }
+
     // Downsample once and blur on a small surface. This buffer lives only while
     // the overlay is visible and contains no QR or password entry pixels.
     pub unsafe fn blur(c: &Canvas, strength: i32) -> Self {

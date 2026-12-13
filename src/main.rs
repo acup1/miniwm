@@ -90,6 +90,9 @@ fn stamp(path: &Path) -> Option<(u64, i64, i64)> {
         .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
 }
 unsafe fn request(app: &mut App, path: &Path, line: &str) -> Result<String, String> {
+    if let Some(key) = line.strip_prefix("tv-pad ") {
+        return app.tv_pad(key);
+    }
     if let Some(cmd) = line.strip_prefix("tv-hold ") {
         let (source, phase) = cmd
             .split_once(' ')

@@ -74,7 +74,7 @@ impl Canvas {
     }
     unsafe fn rounded(&self, x: i32, y: i32, w: i32, h: i32, r: i32) {
         let r = r.min(w / 2).min(h / 2);
-        cairo_new_sub_path(self.cr);
+        cairo_new_path(self.cr);
         for (i, (a, b)) in [
             (x + w - r, y + r),
             (x + w - r, y + h - r),
@@ -93,6 +93,8 @@ impl Canvas {
                 i as f64 * FRAC_PI_2,
             );
         }
+        // Fill closes paths implicitly, but the glass panel also strokes the rim.
+        cairo_close_path(self.cr);
     }
     unsafe fn label(&self, s: &str, x: i32, y: i32, w: i32, px: i32, color: u32, center: bool) {
         if w <= 0 {
@@ -240,6 +242,8 @@ pub struct Ui {
     previews: crate::scene::Layer,
     pub tv: tv::Tv,
     modal: Sprite,
+    indicator: Option<hold::Indicator>,
+    feedback: Sprite,
     bars: Vec<Sprite>,
     hits: Vec<(Rect, Action)>,
     stats: Stats,
@@ -253,6 +257,8 @@ impl Ui {
             tv: Default::default(),
             help: None,
             modal: null_mut(),
+            indicator: None,
+            feedback: null_mut(),
             bars: vec![],
             hits: vec![],
             stats: Stats::default(),
@@ -454,6 +460,10 @@ impl App {
         }
         if self.ui.modal.is_null() {
             self.ui.modal = sprite(self.host.overlay);
+        }
+        self.ui.indicator = None;
+        if !self.ui.feedback.is_null() {
+            wlr_scene_node_set_enabled(&mut (*self.ui.feedback).node, false);
         }
         wlr_scene_node_set_enabled(&mut (*self.ui.modal).node, false);
         if !self.ui.previews.is_null() {

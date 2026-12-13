@@ -5,6 +5,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PadMode {
+    Inactive,
+    Menu,
+    VacuumTube,
+    Pointer,
+    Zen,
+}
+
+fn app_pad_mode(app_id: &str) -> PadMode {
+    match app_id.to_ascii_lowercase().as_str() {
+        "rocks.shy.vacuumtube" | "vacuumtube" => PadMode::VacuumTube,
+        "zen" | "zen-beta" | "zen-twilight" | "app.zen_browser.zen" => PadMode::Zen,
+        name if name.contains("moonlight") => PadMode::Inactive,
+        _ => PadMode::Pointer,
+    }
+}
+
 impl Host {
     unsafe fn keyboard_caps(&mut self) {
         let kb = self.keyboards.last().copied().unwrap_or(null_mut());
@@ -37,7 +55,19 @@ impl Host {
                 if !app.ui.tv.cursor_hidden()
                     && (*app.host.seat).pointer_state.focused_client == e.seat_client
                 {
-                    wlr_cursor_set_surface(app.host.cursor, e.surface, e.hotspot_x, e.hotspot_y)
+                    if e.surface.is_null()
+                        && app.ui.tv.pointer_view == Some(app.focus)
+                        && app.pad_mode() == PadMode::Zen
+                    {
+                        // Page CSS can hide the browser cursor even while the stick moves.
+                        wlr_cursor_set_xcursor(
+                            app.host.cursor,
+                            app.host.theme,
+                            c"left_ptr".as_ptr(),
+                        );
+                    } else {
+                        wlr_cursor_set_surface(app.host.cursor, e.surface, e.hotspot_x, e.hotspot_y)
+                    }
                 }
             },
         );
@@ -545,6 +575,44 @@ impl App {
         }
         false
     }
+    fn pad_mode(&self) -> PadMode {
+        let tv = &self.ui.tv;
+        if !tv.enabled || self.ui.help.is_some() || self.ui.overview.is_some() {
+            return PadMode::Inactive;
+        }
+        if tv.open || tv.quick.is_some() {
+            return PadMode::Menu;
+        }
+        self.view(self.focus)
+            .filter(|v| v.window() && !v.top.is_null())
+            .map(|v| app_pad_mode(&v.label()))
+            .unwrap_or(PadMode::Inactive)
+    }
+
+    // Resolve focus and dispatch in one compositor event. The web remote and
+    // Bluetooth keyboards never take this path.
+    pub unsafe fn tv_pad(&mut self, key: &str) -> Result<String, String> {
+        let key = match key {
+            "select" | "start" if self.ui.tv.dedicated => return Ok("inactive\n".into()),
+            "select" => "exit",
+            "start" => "home",
+            "menu" => "menu",
+            "ok" | "back" | "left" | "right" | "up" | "down" | "play" | "stop" => {
+                if self.pad_mode() == PadMode::VacuumTube {
+                    // VacuumTube already processes the shared controller, including
+                    // both stick axes, the D-pad and A/B, via navigator.getGamepads.
+                    return Ok("native\n".into());
+                }
+                if key == "ok" {
+                    return self.hold_input(1, "down");
+                }
+                key
+            }
+            _ => return Err("unknown gamepad button".into()),
+        };
+        self.execute(crate::config::Action::TvKey(key.into()))
+    }
+
     pub unsafe fn hide_tv_pointer(&mut self) {
         if self.ui.tv.dedicated {
             self.ui.tv.last_motion = None;
@@ -553,6 +621,10 @@ impl App {
         }
     }
     unsafe fn pointer_moved(&mut self) {
+        if self.pad_mode() == PadMode::VacuumTube {
+            self.hide_tv_pointer();
+            return;
+        }
         let t = &mut self.ui.tv;
         if !t.dedicated || t.open || t.quick.is_some() {
             return;
@@ -563,33 +635,34 @@ impl App {
         t.last_motion = Some((Instant::now(), self.focus));
     }
     pub unsafe fn expire_pointer(&mut self) {
-        if self
-            .ui
-            .tv
-            .last_motion
-            .is_some_and(|(when, id)| id != self.focus || when.elapsed() >= Duration::from_secs(3))
-        {
+        let Some((when, id)) = self.ui.tv.last_motion else {
+            return;
+        };
+        if id != self.focus {
             self.hide_tv_pointer();
+        } else if when.elapsed() >= Duration::from_secs(3) {
+            if self.pad_mode() == PadMode::Zen {
+                // Idle hides the image, but A still clicks at the saved position.
+                self.ui.tv.last_motion = None;
+                wlr_cursor_unset_image(self.host.cursor);
+            } else {
+                self.hide_tv_pointer();
+            }
         }
     }
     // Local gamepad events use the compositor seat, with no global uinput
     // device and no effect on a different seat or desktop.
     pub unsafe fn tv_pointer(&mut self, command: &str) -> Result<String, String> {
-        let tv = &self.ui.tv;
-        let active = tv.enabled
-            && !tv.open
-            && tv.quick.is_none()
-            && self.ui.help.is_none()
-            && self.ui.overview.is_none()
-            && self.view(self.focus).is_some_and(|v| {
-                v.window()
-                    && !v.top.is_null()
-                    && !v.label().to_ascii_lowercase().contains("moonlight")
-            });
-        if command.starts_with("move ") && (tv.open || tv.quick.is_some()) && tv.dedicated {
+        let mode = self.pad_mode();
+        let active = matches!(mode, PadMode::Pointer | PadMode::Zen);
+        if command.starts_with("move ")
+            && ((mode == PadMode::Menu && self.ui.tv.dedicated) || mode == PadMode::VacuumTube)
+        {
+            // The same directional path handles stick and D-pad. Exclusive
+            // readers send arrows, shared ones defer to the native client.
             return Ok("menu\n".into());
         }
-        if command == "accept" && (!active || tv.pointer_view != Some(self.focus)) {
+        if command == "accept" && (!active || self.ui.tv.pointer_view != Some(self.focus)) {
             return self.execute(crate::config::Action::TvKey("ok".into()));
         }
         if !active {
@@ -601,6 +674,9 @@ impl App {
         let seat = self.host.seat;
         match command {
             "accept" | "click" => {
+                if mode == PadMode::Zen {
+                    self.pointer_moved();
+                }
                 if self.pointer(now) != self.focus
                     || (*seat).pointer_state.focused_surface.is_null()
                 {

@@ -475,8 +475,10 @@ impl App {
                 if (*v.top).scheduled.maximized != (free && v.maximized) {
                     wlr_xdg_toplevel_set_maximized(v.top, free && v.maximized);
                 }
-                if (*v.top).scheduled.activated != focused {
-                    wlr_xdg_toplevel_set_activated(v.top, focused);
+                // Native gamepad clients must also lose activation under TV overlays.
+                let active = focused && !self.ui.tv.open && self.ui.tv.quick.is_none();
+                if (*v.top).scheduled.activated != active {
+                    wlr_xdg_toplevel_set_activated(v.top, active);
                 }
                 if (*v.top).scheduled.fullscreen != full {
                     wlr_xdg_toplevel_set_fullscreen(v.top, full);
@@ -514,10 +516,10 @@ impl App {
     }
     pub unsafe fn update(&mut self) {
         self.expire_pointer();
-        let holding = self.tick_hold();
-        if self.tick_settings() || holding || self.ui.tv.dirty || self.ui.refresh_due() {
+        if self.tick_settings() || self.ui.tv.dirty || self.ui.refresh_due() {
             self.redraw_ui();
         }
+        self.tick_hold();
         self.children
             .retain_mut(|ch| ch.try_wait().ok().flatten().is_none());
         let mut gone = vec![];

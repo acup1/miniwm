@@ -94,6 +94,7 @@ pub struct Menu {
     expiry: Option<Instant>,
     capture: Option<Picture>,
     blurred: Option<Picture>,
+    glass: Option<(Rect, bool, Picture)>,
     size: (i32, i32),
 }
 
@@ -229,6 +230,9 @@ impl Menu {
         }
     }
     fn reset(&mut self, page: Page, row: usize) {
+        if matches!(page, Wallpapers | Qr) || matches!(self.page, Wallpapers | Qr) {
+            self.blurred = None;
+        }
         self.apply_when_ready = false;
         self.password.clear();
         self.upper = false;
@@ -441,7 +445,7 @@ impl App {
                 mic(),
                 night(),
                 row(Media, tr("Медиа", "Media")),
-                Row::new(Home, tr("Главная", "Home"), ""),
+                Row::new(Home, tr("Домой", "Home"), ""),
                 row(Windows, tr("Открытые", "Running")),
                 row(Settings, settings),
                 if self.cfg.tv_pair.is_some() {
@@ -819,7 +823,6 @@ impl App {
         let rows = self.quick_items();
         let tv = &mut self.ui.tv;
         let p = &tv.prefs;
-        let progress = tv.progress();
         let Some(m) = tv.quick.as_mut() else {
             p.tint(c);
             return;
@@ -879,9 +882,9 @@ impl App {
         let ph = px(if keyboard {
             624
         } else if guide {
-            614
+            602
         } else {
-            108 + count as i32 * 68
+            94 + count as i32 * 68
         });
         let x = if keyboard {
             (w - pw) / 2
@@ -894,42 +897,72 @@ impl App {
         let fg = if p.light { 0x151f31 } else { 0xf6f8ff };
         let bg = if p.light { 0xf3f6ff } else { 0x111726 };
         let secondary = if p.light { 0x384459 } else { 0xcad3e6 };
-        // Clip the frosted sample to the panel. Glass refracts a magnified
-        // area about the panel centre and adds a specular gradient and rim.
         let preview = m.page == Wallpapers;
-        if !preview && m.blurred.is_none() {
-            m.blurred = Some(Picture::blur(c, p.blur))
+        let panel = Rect::new(x, y, pw, ph);
+        let glass = p.glass && pw >= 2 && ph >= 2;
+        if m.blurred.is_none() {
+            m.glass = None;
+            m.blurred = Some(Picture::blur(c, p.blur));
         }
-        c.color(0x030713, if preview { 0.12 } else { 0.38 });
+        let sample = m.blurred.as_mut().unwrap();
+        if glass
+            && !m
+                .glass
+                .as_ref()
+                .is_some_and(|(r, light, _)| *r == panel && *light == p.light)
+        {
+            m.glass = Some((panel, p.light, sample.glass(c, panel, radius, p.light)));
+        }
+        c.color(
+            0x030713,
+            if preview {
+                0.12
+            } else if glass {
+                0.24
+            } else {
+                0.38
+            },
+        );
         cairo_paint(c.cr);
+        if glass {
+            // A soft shadow separates the transparent rim from bright content.
+            for n in (1..=8).rev() {
+                let d = px(2 * n);
+                c.rounded(x - d, y + px(6) - d, pw + 2 * d, ph + 2 * d, radius + d);
+                c.color(0x020714, 0.04);
+                cairo_fill(c.cr);
+            }
+        }
         c.rounded(x, y, pw, ph, radius);
         cairo_save(c.cr);
         cairo_clip(c.cr);
-        if !preview {
-            if let Some(sample) = m.blurred.as_mut() {
-                let lens = if p.glass {
-                    Rect::new(-(x + pw / 2) / 6, -(y + ph / 2) / 6, w + w / 6, h + h / 6)
-                } else {
-                    full
-                };
-                sample.paint(c, lens, false);
-            }
-        }
-        c.color(bg, if p.glass && !preview { 0.63 } else { 0.87 });
-        cairo_paint(c.cr);
-        if p.glass {
+        if glass {
+            m.glass.as_mut().unwrap().2.paint(c, panel, false);
             let sheen = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
-            for (at, a) in [(0., 0.26), (0.37, 0.03), (0.75, 0.0), (1., 0.15)] {
+            for (at, a) in [(0., 0.13), (0.36, 0.025), (0.73, 0.0), (1., 0.075)] {
                 cairo_pattern_add_color_stop_rgba(sheen, at, 1., 1., 1., a);
             }
             cairo_set_source(c.cr, sheen);
             cairo_paint(c.cr);
             cairo_pattern_destroy(sheen);
+        } else {
+            sample.paint(c, full, false);
+            c.color(bg, 0.87);
+            cairo_paint(c.cr);
         }
         cairo_restore(c.cr);
         c.rounded(x, y, pw, ph, radius);
-        c.color(0xffffff, if p.glass { 0.62 } else { 0.14 });
-        cairo_set_line_width(c.cr, s.max(1.) * if p.glass { 2. } else { 1. });
+        if glass {
+            let rim = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
+            for (at, a) in [(0., 0.88), (0.36, 0.25), (0.62, 0.10), (1., 0.66)] {
+                cairo_pattern_add_color_stop_rgba(rim, at, 1., 1., 1., a);
+            }
+            cairo_set_source(c.cr, rim);
+            cairo_pattern_destroy(rim);
+        } else {
+            c.color(0xffffff, 0.14);
+        }
+        cairo_set_line_width(c.cr, s.max(1.) * if glass { 1.25 } else { 1. });
         cairo_stroke(c.cr);
         let inset = px(20);
         c.label(
@@ -1041,16 +1074,12 @@ impl App {
                 }
                 cairo_fill(c.cr);
                 if on && m.page == Windows {
-                    if let Some(progress) = progress {
-                        c.pill(
-                            left + px(13),
-                            top + height - px(8),
-                            ((width - px(26)) as f64 * progress) as i32,
-                            px(5),
-                            px(2),
-                            0xbd333e,
-                        );
-                    }
+                    self.ui.indicator = Some(hold::Indicator::Bar(Rect::new(
+                        c.r.x + left + px(13),
+                        c.r.y + top + height - px(8),
+                        width - px(26),
+                        px(5).max(1),
+                    )));
                 }
                 let ink = if on { 0x101b2a } else { fg };
                 let sub = if on { ink } else { secondary };
@@ -1073,7 +1102,40 @@ impl App {
                 } else {
                     width - px(191)
                 };
-                c.label(&row.name, left + px(18), cy, label_w, px(18), ink, false);
+                let icon = if row.item == Home {
+                    // Draw the house directly so it also works without a symbol font.
+                    c.color(ink, 1.);
+                    cairo_new_path(c.cr);
+                    for (dx, dy) in [
+                        (0, 0),
+                        (11, -10),
+                        (22, 0),
+                        (19, 0),
+                        (19, 10),
+                        (13, 10),
+                        (13, 3),
+                        (9, 3),
+                        (9, 10),
+                        (3, 10),
+                        (3, 0),
+                    ] {
+                        cairo_line_to(c.cr, (left + px(18 + dx)) as _, (cy + px(dy)) as _);
+                    }
+                    cairo_close_path(c.cr);
+                    cairo_fill(c.cr);
+                    px(32)
+                } else {
+                    0
+                };
+                c.label(
+                    &row.name,
+                    left + px(18) + icon,
+                    cy,
+                    label_w - icon,
+                    px(18),
+                    ink,
+                    false,
+                );
                 if row.item == Accent {
                     for (n, color) in ACCENTS.iter().enumerate() {
                         let cx = left + width - px(162 - n as i32 * 32);

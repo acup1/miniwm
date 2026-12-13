@@ -251,7 +251,7 @@ BUTTONS = {
     102: "home", 172: "home", 139: "menu", 164: "play", 207: "play", 166: "stop",
     544: "up", 545: "down", 546: "left", 547: "right",
     304: "ok", 305: "back", 307: "play", 308: "stop",
-    314: "exit", 315: "home", 316: "menu",
+    314: "select", 315: "start", 316: "menu",
 }
 EVENT = struct.Struct("@llHHi")
 CEC = {
@@ -282,6 +282,18 @@ def stick_axis(source, axis):
 
 
 def evdev(args):
+    def button(key, gamepad=True):
+        # A shared gamepad is also visible to clients via the Gamepad API.
+        # An exclusive reader has to provide the keyboard fallback itself.
+        try:
+            if gamepad and (not args.grab or key in ("select", "start")):
+                return exchange("tv-pad " + key)
+            if key == "ok":
+                return exchange("tv-hold pad down")
+            return send(key)
+        except ValueError:
+            return b""  # No TV session.
+
     with open(args.device, "rb", buffering=0) as source:
         if args.grab:
             import fcntl
@@ -320,7 +332,7 @@ def evdev(args):
                             else:
                                 nav = "down" if y > 0 else "up"
                             if nav != direction or now >= repeat:
-                                press(nav)
+                                button(nav)
                                 repeat = now + (.34 if nav != direction else .135)
                                 direction = nav
                         due = now + .035
@@ -344,15 +356,12 @@ def evdev(args):
                     held = None
                 elif kind == 1 and (value == 1 or (value == 2 and code in (103,105,106,108))):
                     if code in (28,96,304,352,353):
-                        try:
-                            if exchange("tv-hold pad down").strip() == b"held":
-                                held, pulse = code, now + .15
-                        except ValueError:
-                            pass
+                        if button("ok", code == 304).strip() == b"held":
+                            held, pulse = code, now + .15
                     elif code == 317:
                         exchange("tv-pointer click")
                     elif key := BUTTONS.get(code):
-                        press(key)
+                        button(key, 304 <= code <= 316 or 544 <= code <= 547)
                 elif kind == 3 and code in (0, 1) and not args.no_pointer:
                     center, span, _ = axes[code]
                     amount = max(-1., min(1., (value - center) / span))
@@ -364,7 +373,7 @@ def evdev(args):
                         y = amount
                 elif kind == 3 and code in (16, 17) and value:
                     pair = ("left", "right") if code == 16 else ("up", "down")
-                    press(pair[value > 0])
+                    button(pair[value > 0])
         finally:
             if held is not None:
                 exchange("tv-hold pad cancel")

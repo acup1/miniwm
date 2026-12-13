@@ -375,7 +375,9 @@ impl App {
         } else if self.ui.tv.quick.is_some() {
             return self.quick_key(key);
         }
-        if key == "home" || (key == "back" && self.ui.tv.enabled && !self.ui.tv.open) {
+        if key == "home"
+            || (key == "back" && self.ui.tv.enabled && !self.ui.tv.open && !self.ui.tv.dedicated)
+        {
             self.ui.help = None;
             self.ui.overview = None;
             self.ui.tv.enabled = true;
@@ -462,7 +464,7 @@ impl App {
                 "right" => (KEY_RIGHT, XKB_KEY_Right),
                 "ok" => (KEY_ENTER, XKB_KEY_Return),
                 "play" => (KEY_SPACE, XKB_KEY_space),
-                "stop" => (KEY_ESC, XKB_KEY_Escape),
+                "stop" | "back" => (KEY_ESC, XKB_KEY_Escape),
                 _ => return Err("unknown key".into()),
             };
             if let Some(t) = self.view_mut(self.focus).and_then(|v| v.terminal.as_mut()) {
@@ -665,6 +667,9 @@ impl App {
         .into_iter()
         .enumerate()
         {
+            if i == 3 && tv.quick.is_some() {
+                continue;
+            }
             let width = px(width);
             let x = if i == 3 { w - gutter - px(192) } else { left };
             let on = tv.nav == Some(i);
@@ -702,15 +707,17 @@ impl App {
                 .push((Rect::new(r.x + x, r.y + nav_y - px(22), width, px(44)), i));
             left += width + px(6);
         }
-        c.label(
-            &p.clock(&self.ui.stats.clock),
-            w - gutter - px(138),
-            nav_y,
-            px(144),
-            px(22),
-            0xf5f8ff,
-            true,
-        );
+        if tv.quick.is_none() {
+            c.label(
+                &p.clock(&self.ui.stats.clock),
+                w - gutter - px(138),
+                nav_y,
+                px(144),
+                px(22),
+                0xf5f8ff,
+                true,
+            );
+        }
         if cards.is_empty() {
             c.label(
                 if tv.tab == 2 {
@@ -784,24 +791,33 @@ impl App {
                 h * (30 + ((i - start) / 7) as i32 * 24) / 100
             };
             let side = px(if on { 104 } else { 90 });
-            let round = |diameter: i32, colour: u32| {
-                c.pill(
-                    cx - diameter / 2,
-                    cy - diameter / 2,
-                    diameter,
-                    diameter,
-                    diameter / 2,
-                    colour,
-                )
-            };
+            let radius = side as f64 / 2.;
             if on {
-                round(side + px(14), accent);
-                round(side + px(7), 0x0b1423)
+                let ring_radius = radius + 5. * s;
+                let width = 4. * s;
+                c.color(0x0b1423, 1.);
+                cairo_new_path(c.cr);
+                cairo_arc(c.cr, cx as _, cy as _, ring_radius, 0., 4. * FRAC_PI_2);
+                cairo_fill_preserve(c.cr);
+                c.color(accent, 1.);
+                cairo_set_line_width(c.cr, width);
+                cairo_stroke(c.cr);
+                if tv.tab == 2 && tv.quick.is_none() {
+                    self.ui.indicator = Some(hold::Indicator::Ring {
+                        x: r.x + cx,
+                        y: r.y + cy,
+                        radius: ring_radius,
+                        width,
+                    });
+                }
             }
             let base = [
                 0x243b58, 0x344055, 0x433859, 0x24474e, 0x3e3951, 0x244054, 0x31425e,
             ][i % 7];
-            round(side, if p.light { 0xf6f7fc } else { base });
+            c.color(if p.light { 0xf6f7fc } else { base }, 1.);
+            cairo_new_path(c.cr);
+            cairo_arc(c.cr, cx as _, cy as _, radius, 0., 4. * FRAC_PI_2);
+            cairo_fill(c.cr);
             if tv.icons.len() >= 128 && !tv.icons.contains_key(&card.icon) {
                 tv.icons.clear()
             }
@@ -827,21 +843,6 @@ impl App {
                     if p.light { DARK } else { 0xffffff },
                     true,
                 )
-            }
-            if on && tv.tab == 2 && tv.quick.is_none() {
-                if let Some(progress) = tv.progress() {
-                    c.color(0xff656b, 1.);
-                    cairo_set_line_width(c.cr, px(6) as f64);
-                    cairo_arc(
-                        c.cr,
-                        cx as _,
-                        cy as _,
-                        (side + px(11)) as f64 / 2.,
-                        -FRAC_PI_2,
-                        -FRAC_PI_2 + progress * 4. * FRAC_PI_2,
-                    );
-                    cairo_stroke(c.cr);
-                }
             }
             let label_y = cy + px(77);
             c.label(

@@ -161,3 +161,25 @@ with Session("bind Super+b tv\n", tv=True) as wm:
     key("back")
     assert state()["tv"]["menu"] and not json.loads(wm.ctl("remote list"))["apps"]
     print("Dedicated TV, XDG apps and icons, Guide, switch, settings and empty list: ok")
+
+# A missing cairo_close_path used to leave both panels without a top rim.
+session = Session(tv=True)
+settings = session.root / "miniwm/tv.json"
+settings.parent.mkdir()
+settings.write_text(json.dumps({"glass": True, "wallpaper": "miniwm-aurora.png"}))
+with session as wm:
+    wait_for(lambda t: t["wallpaperReady"])
+    wm.ctl("terminal")
+    wm.ctl("terminal")
+    keys("home up right right ok menu")
+    for page, top in (("Guide", 59), ("Windows", 245)):
+        assert panel()["page"] == page
+        time.sleep(.1)
+        frame = wm.capture()
+        for x in (820, 900, 1020):
+            rim = sum(frame.getpixel((x, top-1)))
+            outside = sum(frame.getpixel((x, top-2)))
+            assert rim > outside + 40, (page, x, rim, outside)
+        if page == "Guide":
+            keys("down down down down down ok")
+    print("Liquid Glass top rim on Guide and Running apps: ok")
