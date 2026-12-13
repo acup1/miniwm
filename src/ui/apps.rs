@@ -11,7 +11,14 @@ pub(super) struct Application {
 }
 impl Application {
     pub fn matches(&self, id: &str) -> bool {
-        !id.is_empty() && self.aliases.iter().any(|a| a.eq_ignore_ascii_case(id))
+        !id.is_empty()
+            && self.aliases.iter().any(|a| {
+                a.eq_ignore_ascii_case(id)
+                    || (a.len() >= 4
+                        && id
+                            .rsplit_once('.')
+                            .is_some_and(|(_, part)| a.eq_ignore_ascii_case(part)))
+            })
     }
 }
 fn executable(exec: &str) -> String {

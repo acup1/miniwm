@@ -175,6 +175,25 @@ impl Host {
         }
         socket
     }
+    // Wake the Wayland loop as soon as the control socket is readable.
+    // The main loop drains it after dispatch, outside wlroots callbacks.
+    pub unsafe fn watch_control(&mut self, fd: i32) -> Result<(), String> {
+        unsafe extern "C" fn wake(_: i32, _: u32, _: *mut c_void) -> i32 {
+            0
+        }
+        let src = wl_event_loop_add_fd(
+            self.event_loop,
+            fd,
+            WL_EVENT_READABLE,
+            Some(wake),
+            null_mut(),
+        );
+        if src.is_null() {
+            return Err("cannot watch control socket".into());
+        }
+        self.sources.push(src);
+        Ok(())
+    }
     pub unsafe fn finish(&mut self) {
         self.links.clear();
         for source in self.sources.drain(..) {
@@ -298,7 +317,7 @@ unsafe fn new_view(app: &mut App, _: usize, p: *mut c_void) {
             .tv
             .launching
             .take()
-            .is_some_and(|t| t.elapsed().as_secs() < 8)
+            .is_some_and(|t| t.elapsed().as_secs() < 60)
         {
             app.ui.tv.open = false;
         }

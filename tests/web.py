@@ -81,3 +81,30 @@ with Session("tv-app Цветок | exec weston-flower\ntv-command Тест | to
     finally:
         srv.terminate()
         srv.wait(timeout=4)
+
+
+with Session(tv=True) as wm, sp.Popen(["./miniwm-remote", "web", "--port", "0"],
+                                      stdout=sp.PIPE, text=True, env=wm.env) as srv:
+    try:
+        base, token = srv.stdout.readline().strip().split("#")
+        origin = base.rstrip("/")
+        wm.ctl("terminal")
+        for key in ["home", "up", "right", "right", "ok"]:
+            assert post(key, token, origin) == 204
+        def state():
+            return json.loads(wm.ctl("state"))
+        assert state()["tv"]["tab"] == 2
+        assert post("hold-down", token, origin) == 204 and state()["tv"]["holding"]
+        assert post("hold-cancel", token, origin) == 204
+        assert state()["tv"]["menu"] and not state()["tv"]["holding"]
+        assert post("hold-down", token, origin) == 204
+        time.sleep(1.05)
+        assert not state()["tv"]["holding"]
+        assert post("hold-up", token, origin) == 204
+        assert state()["tv"]["menu"] and len(state()["windows"]) == 1
+        assert post("hold-down", token, origin) == 204
+        assert post("hold-up", token, origin) == 204
+        assert not state()["tv"]["menu"] and len(state()["windows"]) == 1
+        print("Web OK release, cancellation and lost connection: ok")
+    finally:
+        srv.terminate()

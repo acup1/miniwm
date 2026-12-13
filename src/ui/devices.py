@@ -92,10 +92,8 @@ def media(method):
 def change(op, value, secret):
     if op in ("", "refresh"):
         return True
-    if op == "volume":
-        return run("wpctl", "set-volume", "-l", "1", SINK, value) is not None
-    if op in ("mic", "mute"):
-        return run("wpctl", "set-mute", MIC if op == "mic" else SINK, "toggle") is not None
+    if op == "mic":
+        return run("wpctl", "set-mute", MIC, "toggle") is not None
     if op == "output" and value.isdigit():
         return run("wpctl", "set-default", value) is not None
     if op == "wifi":

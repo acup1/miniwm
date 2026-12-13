@@ -65,6 +65,7 @@ impl Host {
                 ev.delta_x,
                 ev.delta_y,
             );
+            app.pointer_moved();
             if !app.drag_motion() {
                 app.pointer(ev.time_msec);
             }
@@ -72,6 +73,7 @@ impl Host {
         self.watch(&raw mut (*cursor).events.motion_absolute, 0, |app, _, p| {
             let ev = &*p.cast::<wlr_pointer_motion_absolute_event>();
             wlr_cursor_warp_absolute(app.host.cursor, &mut (*ev.pointer).base, ev.x, ev.y);
+            app.pointer_moved();
             if !app.drag_motion() {
                 app.pointer(ev.time_msec);
             }
@@ -278,6 +280,7 @@ unsafe fn device(app: &mut App, _: usize, p: *mut c_void) {
     });
     h.watch(&mut (*dev).events.destroy, id, |app, id, _| {
         app.host.unwatch(id);
+        let _ = app.hold_input(id, "cancel");
         app.host.keyboards.retain(|&k| k as usize != id);
         app.host.consumed.retain(|&(k, _)| k != id);
         app.repeat = None;
@@ -308,10 +311,18 @@ unsafe fn key(app: &mut App, id: usize, p: *mut c_void) {
         if app.repeat.is_some_and(|v| v.0 == code) {
             app.repeat = None
         }
+        if matches!(
+            code,
+            KEY_OK | KEY_SELECT | KEY_ENTER | KEY_KPENTER | KEY_SPACE
+        ) && app.hold_source(id)
+        {
+            let _ = app.hold_input(id, "up");
+        }
         if app.host.consumed.remove(&(id, code)) {
             return;
         }
     } else {
+        app.hide_tv_pointer();
         app.host.logo_tap = matches!(code, KEY_LEFTMETA | KEY_RIGHTMETA).then_some((id, code));
         let mods = wlr_keyboard_get_modifiers(kb)
             & (WLR_MODIFIER_LOGO | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT | WLR_MODIFIER_ALT);
@@ -342,6 +353,16 @@ unsafe fn key(app: &mut App, id: usize, p: *mut c_void) {
             }
             if app.password_key(xkb_state_key_get_one_sym((*kb).xkb_state, code + 8)) {
                 app.host.consumed.insert((id, code));
+                return;
+            }
+            if matches!(
+                code,
+                KEY_OK | KEY_SELECT | KEY_ENTER | KEY_KPENTER | KEY_SPACE
+            ) && mods == 0
+                && app.hold_target().is_some()
+            {
+                app.host.consumed.insert((id, code));
+                let _ = app.hold_input(id, "down");
                 return;
             }
             // Bluetooth HID remotes exposed as a regular libinput keyboard.
@@ -524,6 +545,33 @@ impl App {
         }
         false
     }
+    pub unsafe fn hide_tv_pointer(&mut self) {
+        if self.ui.tv.dedicated {
+            self.ui.tv.last_motion = None;
+            self.ui.tv.pointer_view = None;
+            wlr_cursor_unset_image(self.host.cursor);
+        }
+    }
+    unsafe fn pointer_moved(&mut self) {
+        let t = &mut self.ui.tv;
+        if !t.dedicated || t.open || t.quick.is_some() {
+            return;
+        }
+        if t.last_motion.is_none() {
+            wlr_cursor_set_xcursor(self.host.cursor, self.host.theme, c"left_ptr".as_ptr());
+        }
+        t.last_motion = Some((Instant::now(), self.focus));
+    }
+    pub unsafe fn expire_pointer(&mut self) {
+        if self
+            .ui
+            .tv
+            .last_motion
+            .is_some_and(|(when, id)| id != self.focus || when.elapsed() >= Duration::from_secs(3))
+        {
+            self.hide_tv_pointer();
+        }
+    }
     // Local gamepad events use the compositor seat, with no global uinput
     // device and no effect on a different seat or desktop.
     pub unsafe fn tv_pointer(&mut self, command: &str) -> Result<String, String> {
@@ -538,6 +586,9 @@ impl App {
                     && !v.top.is_null()
                     && !v.label().to_ascii_lowercase().contains("moonlight")
             });
+        if command.starts_with("move ") && (tv.open || tv.quick.is_some()) && tv.dedicated {
+            return Ok("menu\n".into());
+        }
         if command == "accept" && (!active || tv.pointer_view != Some(self.focus)) {
             return self.execute(crate::config::Action::TvKey("ok".into()));
         }
@@ -586,6 +637,7 @@ impl App {
                 let x = ((*c).x + dx).clamp(r.x as f64, (r.x + r.w - 1) as f64);
                 let y = ((*c).y + dy).clamp(r.y as f64, (r.y + r.h - 1) as f64);
                 wlr_cursor_warp_closest(c, null_mut(), x, y);
+                self.pointer_moved();
                 self.ui.tv.pointer_view = Some(self.focus);
                 self.pointer(now);
                 wlr_seat_pointer_notify_frame(seat);
@@ -614,7 +666,7 @@ impl App {
             surface = null_mut();
         }
         if !surface.is_null() {
-            if (*h.seat).pointer_state.focused_surface.is_null() {
+            if !self.ui.tv.cursor_hidden() && (*h.seat).pointer_state.focused_surface.is_null() {
                 wlr_cursor_set_xcursor(cur, h.theme, c"left_ptr".as_ptr());
             }
             wlr_seat_pointer_notify_enter(h.seat, surface, x, y);
@@ -628,6 +680,9 @@ impl App {
             } else {
                 wlr_cursor_set_xcursor(cur, h.theme, c"left_ptr".as_ptr());
             }
+        }
+        if self.ui.tv.cursor_hidden() {
+            wlr_cursor_unset_image(cur)
         }
         while !node.is_null() && !(*node).parent.is_null() && (*node).parent != h.windows {
             node = &mut (*(*node).parent).node

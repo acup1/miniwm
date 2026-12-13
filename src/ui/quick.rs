@@ -78,6 +78,8 @@ pub struct Menu {
     hits: Vec<(Rect, usize)>,
     status: Value,
     work: Option<Work>,
+    audio: Option<super::audio::Mixer>,
+    audio_until: Option<Instant>,
     last: Option<Instant>,
     pending: std::collections::VecDeque<Value>,
     error: bool,
@@ -100,14 +102,14 @@ impl tv::Tv {
         self.gallery.ready()
     }
     pub fn cursor_hidden(&self) -> bool {
-        self.dedicated && (self.open || self.quick.is_some())
+        self.dedicated && (self.open || self.quick.is_some() || self.last_motion.is_none())
     }
     pub fn panel_state(&self) -> Value {
         self.quick
             .as_ref()
             .map(|m| {
                 json!({"page":format!("{:?}",m.page),"row":m.row,
-            "busy":m.work.is_some()||m.qr_rx.is_some(),"qrReady":m.qr.is_some(),"error":m.error,
+            "busy":m.work.is_some()||m.qr_rx.is_some()||m.audio.as_ref().is_some_and(|a|a.busy()),"qrReady":m.qr.is_some(),"error":m.error,
             "wallpapers":m.walls.len(),"preview":self.gallery.name})
             })
             .unwrap_or(Value::Null)
@@ -168,6 +170,16 @@ impl Menu {
     }
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(audio) = self.audio.as_mut() {
+            if audio.failed() {
+                self.error = true;
+                changed = true
+            }
+            if !audio.busy() && self.audio_until.is_some_and(|t| t <= Instant::now()) {
+                self.audio_until = None;
+                self.last = None;
+            }
+        }
         if let Some(image) = self.qr_rx.as_ref().and_then(|r| r.try_recv().ok()) {
             self.qr_rx = None;
             self.error = image.is_none();
@@ -186,7 +198,15 @@ impl Menu {
                 if !self.status.is_object() {
                     self.status = json!({})
                 }
-                self.status.as_object_mut().unwrap().extend(data.clone());
+                for (key, value) in data {
+                    if self.audio_until.is_some()
+                        && matches!(key.as_str(), "volume" | "muted")
+                        && self.status.get(key).is_some()
+                    {
+                        continue;
+                    }
+                    self.status[key] = value.clone();
+                }
             }
             changed = true
         }
@@ -338,6 +358,14 @@ impl App {
         changed
     }
 
+    pub(super) fn quick_window(&self) -> Option<usize> {
+        let m = self.ui.tv.quick.as_ref().filter(|m| m.page == Windows)?;
+        self.views
+            .iter()
+            .filter(|v| v.window())
+            .nth(m.row)
+            .map(|v| v.id)
+    }
     fn quick_items(&self) -> Vec<Row> {
         let tv = &self.ui.tv;
         let Some(m) = tv.quick.as_ref() else {
@@ -678,14 +706,18 @@ impl App {
         let mut changed = false;
         match item {
             Volume => {
-                if key == "ok" {
-                    m.send("mute", "", String::new())
-                } else {
-                    m.send(
-                        "volume",
-                        if delta > 0 { "5%+" } else { "5%-" },
-                        String::new(),
-                    )
+                let step = if key == "ok" { 0 } else { delta * 5 };
+                let mixer = m.audio.get_or_insert_with(super::audio::Mixer::new);
+                if mixer.send(step) {
+                    if !m.status.is_object() {
+                        m.status = json!({})
+                    }
+                    if step == 0 {
+                        m.status["muted"] = json!(m.status["muted"] != true)
+                    } else if let Some(level) = m.status["volume"].as_i64() {
+                        m.status["volume"] = json!((level + step as i64).clamp(0, 100));
+                    }
+                    m.audio_until = Some(Instant::now() + Duration::from_millis(650));
                 }
             }
             Brightness => {
@@ -787,6 +819,7 @@ impl App {
         let rows = self.quick_items();
         let tv = &mut self.ui.tv;
         let p = &tv.prefs;
+        let progress = tv.progress();
         let Some(m) = tv.quick.as_mut() else {
             p.tint(c);
             return;
@@ -1007,6 +1040,18 @@ impl App {
                     c.color(fg, if p.light { 0.065 } else { 0.095 })
                 }
                 cairo_fill(c.cr);
+                if on && m.page == Windows {
+                    if let Some(progress) = progress {
+                        c.pill(
+                            left + px(13),
+                            top + height - px(8),
+                            ((width - px(26)) as f64 * progress) as i32,
+                            px(5),
+                            px(2),
+                            0xbd333e,
+                        );
+                    }
+                }
                 let ink = if on { 0x101b2a } else { fg };
                 let sub = if on { ink } else { secondary };
                 let slider = match row.item {

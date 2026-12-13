@@ -3,12 +3,16 @@ use super::*;
 #[derive(Default)]
 pub struct Tv {
     pub enabled: bool,
+    pub dirty: bool,
+    pub last_motion: Option<(Instant, usize)>,
+    pub(super) hold: Option<super::hold::Hold>,
+    backdrop: Option<(bool, String, preferences::Picture)>,
     pub dedicated: bool,
     pub pointer_view: Option<usize>,
     pub prefs: preferences::Prefs,
     pub(super) gallery: preferences::Gallery,
     pub tab: usize,
-    nav: Option<usize>,
+    pub(super) nav: Option<usize>,
     tabs: Vec<(Rect, usize)>,
     pub quick: Option<super::quick::Menu>,
     apps: Vec<apps::Application>,
@@ -49,6 +53,8 @@ impl App {
             .unwrap_or_else(|| app.action.clone())
     }
     unsafe fn open_tv_app(&mut self, action: Action) -> Result<String, String> {
+        self.hide_tv_pointer();
+        self.ui.tv.hold = None;
         self.ui.tv.quick = None;
         if matches!(action, Action::Exec(_) | Action::DesktopFile(_)) {
             self.ui.tv.launching = Some(Instant::now());
@@ -338,8 +344,13 @@ impl App {
         }
     }
     pub unsafe fn tv_key(&mut self, key: &str) -> Result<(), String> {
+        self.ui.tv.hold = None;
+        self.hide_tv_pointer();
         self.ui.tv.pointer_view = None;
         self.repeat = None;
+        if self.ui.tv.open && !matches!(key, "play" | "ok") {
+            self.ui.tv.launching = None;
+        }
         if matches!(key, "pair" | "settings") {
             self.ui.help = None;
             self.ui.overview = None;
@@ -597,35 +608,51 @@ impl App {
         tv.hits.clear();
         tv.tabs.clear();
         tv.cursor = tv.cursor.min(cards.len().saturating_sub(1));
-        c.color(0x0b1021, 1.);
-        cairo_paint(c.cr);
-        tv.gallery.paint(c, false);
         let home = tv.tab == 0;
-        let gradient = |dx: f64, dy: f64, stops: &[(f64, f64)]| {
-            let g = cairo_pattern_create_linear(0., 0., dx, dy);
-            for &(pos, a) in stops {
-                cairo_pattern_add_color_stop_rgba(g, pos, 0.023, 0.037, 0.075, a)
-            }
-            cairo_set_source(c.cr, g);
-            cairo_paint(c.cr);
-            cairo_pattern_destroy(g);
-        };
-        gradient(w as _, 0., &[(0., 0.68), (0.54, 0.05), (1., 0.0)]);
-        if home {
-            gradient(
-                0.,
-                h as _,
-                &[
-                    (0., 0.64),
-                    (0.21, 0.),
-                    (0.52, 0.06),
-                    (0.73, 0.84),
-                    (1., 0.99),
-                ],
-            );
+        if let Some((_, _, pic)) = tv.backdrop.as_mut().filter(|(is_home, name, pic)| {
+            *is_home == home && *name == p.wallpaper && (pic.0, pic.1) == (w, h)
+        }) {
+            pic.paint(c, Rect::new(0, 0, w, h), false);
         } else {
-            c.color(0x091121, 0.77);
-            cairo_paint(c.cr)
+            c.color(0x0b1021, 1.);
+            cairo_paint(c.cr);
+            tv.gallery.paint(c, false);
+
+            let gradient = |dx: f64, dy: f64, stops: &[(f64, f64)]| {
+                let g = cairo_pattern_create_linear(0., 0., dx, dy);
+                for &(pos, a) in stops {
+                    cairo_pattern_add_color_stop_rgba(g, pos, 0.023, 0.037, 0.075, a)
+                }
+                cairo_set_source(c.cr, g);
+                cairo_paint(c.cr);
+                cairo_pattern_destroy(g);
+            };
+            gradient(w as _, 0., &[(0., 0.68), (0.54, 0.05), (1., 0.0)]);
+            if home {
+                gradient(
+                    0.,
+                    h as _,
+                    &[
+                        (0., 0.64),
+                        (0.21, 0.),
+                        (0.52, 0.06),
+                        (0.73, 0.84),
+                        (1., 0.99),
+                    ],
+                );
+            } else {
+                c.color(0x091121, 0.77);
+                cairo_paint(c.cr)
+            }
+
+            if tv.gallery.ready() {
+                cairo_surface_flush(c.surface);
+                tv.backdrop = Some((
+                    home,
+                    p.wallpaper.clone(),
+                    preferences::Picture(w, h, c.pixels.clone()),
+                ));
+            }
         }
         let nav_y = h / 11;
         let mut left = gutter;
@@ -800,6 +827,21 @@ impl App {
                     if p.light { DARK } else { 0xffffff },
                     true,
                 )
+            }
+            if on && tv.tab == 2 && tv.quick.is_none() {
+                if let Some(progress) = tv.progress() {
+                    c.color(0xff656b, 1.);
+                    cairo_set_line_width(c.cr, px(6) as f64);
+                    cairo_arc(
+                        c.cr,
+                        cx as _,
+                        cy as _,
+                        (side + px(11)) as f64 / 2.,
+                        -FRAC_PI_2,
+                        -FRAC_PI_2 + progress * 4. * FRAC_PI_2,
+                    );
+                    cairo_stroke(c.cr);
+                }
             }
             let label_y = cy + px(77);
             c.label(

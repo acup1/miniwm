@@ -18,6 +18,7 @@ use crate::{
 };
 use std::{
     env, fs, io,
+    os::fd::AsRawFd,
     os::{
         linux::net::SocketAddrExt,
         unix::{
@@ -89,6 +90,17 @@ fn stamp(path: &Path) -> Option<(u64, i64, i64)> {
         .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
 }
 unsafe fn request(app: &mut App, path: &Path, line: &str) -> Result<String, String> {
+    if let Some(cmd) = line.strip_prefix("tv-hold ") {
+        let (source, phase) = cmd
+            .split_once(' ')
+            .ok_or("hold source and phase required")?;
+        let source = match source {
+            "pad" => 1,
+            "web" => 2,
+            _ => return Err("unknown input".into()),
+        };
+        return app.hold_input(source, phase);
+    }
     if let Some(cmd) = line.strip_prefix("tv-pointer ") {
         return app.tv_pointer(cmd);
     }
@@ -121,6 +133,7 @@ unsafe fn run(cfg: Config, path: PathBuf, capture: bool, tv: bool) -> Result<(),
     let display = (*app).host.display;
     let event_loop = (*app).host.event_loop;
     let result = (|| -> Result<(), String> {
+        (*app).host.watch_control(socket.as_raw_fd())?;
         if !wlr_backend_start((*app).host.backend) {
             return Err("cannot start backend".into());
         }

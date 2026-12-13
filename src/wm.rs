@@ -513,7 +513,9 @@ impl App {
         self.pointer(0);
     }
     pub unsafe fn update(&mut self) {
-        if self.tick_settings() || self.ui.due() {
+        self.expire_pointer();
+        let holding = self.tick_hold();
+        if self.tick_settings() || holding || self.ui.tv.dirty || self.ui.refresh_due() {
             self.redraw_ui();
         }
         self.children
@@ -686,7 +688,18 @@ impl App {
                 self.tv_key(if self.ui.tv.enabled { "exit" } else { "home" })?;
             }
             TvKey(key) => {
+                let previous = (self.ui.tv.open, self.ui.tv.quick.is_some(), self.focus);
                 self.tv_key(&key)?;
+                let current = (self.ui.tv.open, self.ui.tv.quick.is_some(), self.focus);
+                if self.ui.tv.dedicated
+                    && previous == current
+                    && !matches!(key.as_str(), "home" | "exit" | "menu" | "pair" | "settings")
+                {
+                    // A change of selection requires no window re-layout. Draw
+                    // the latest state at most once per frame during repeats.
+                    self.ui.tv.dirty |= current.0 || current.1;
+                    return Ok("ok\n".into());
+                }
             }
             Help => {
                 self.ui.overview = None;
@@ -969,7 +982,7 @@ impl App {
                 let c = &*self.host.cursor;
                 json!({"x":c.x,"y":c.y})
             });
-        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"wallpaperReady":self.ui.tv.wallpaper_ready(),"cursorHidden":self.ui.tv.cursor_hidden(),"tab":self.ui.tv.tab,"panel":self.ui.tv.panel_state(),"preferences":self.ui.tv.prefs.json(),"pointer":pointer,"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
+        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"holding":self.ui.tv.holding(),"wallpaperReady":self.ui.tv.wallpaper_ready(),"cursorHidden":self.ui.tv.cursor_hidden(),"tab":self.ui.tv.tab,"panel":self.ui.tv.panel_state(),"preferences":self.ui.tv.prefs.json(),"pointer":pointer,"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
             "fullscreen":self.full,"outputs":outputs,"desktops":desktops,"windows":windows,"panels":panels})
     }
     fn status(&self) -> String {

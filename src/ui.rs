@@ -14,6 +14,8 @@ use std::{
 };
 
 mod apps;
+mod audio;
+mod hold;
 mod overview;
 mod preferences;
 mod quick;
@@ -213,6 +215,9 @@ impl Stats {
                 Some(format!("BAT  {n}%"))
             })
         });
+        self.clock_only()
+    }
+    fn clock_only(&mut self) {
         unsafe {
             let now = time(null_mut());
             let mut t = std::mem::zeroed();
@@ -257,6 +262,18 @@ impl Ui {
     pub fn due(&self) -> bool {
         self.last.elapsed() >= Duration::from_secs(1)
     }
+    pub fn refresh_due(&mut self) -> bool {
+        if !self.due() {
+            return false;
+        }
+        if !self.tv.dedicated {
+            return true;
+        }
+        self.last = Instant::now();
+        let clock = self.stats.clock.clone();
+        self.stats.clock_only();
+        (self.tv.open || self.tv.quick.is_some()) && self.stats.clock != clock
+    }
     pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
         self.hits
             .iter()
@@ -266,6 +283,7 @@ impl Ui {
 }
 impl App {
     pub unsafe fn redraw_ui(&mut self) {
+        self.ui.tv.dirty = false;
         if self.ui.due() {
             if self.cfg.bar || self.ui.tv.open || self.ui.tv.quick.is_some() {
                 self.ui.stats.refresh(self.ui.last.elapsed().as_secs_f64());

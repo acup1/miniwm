@@ -88,7 +88,7 @@ with session as wm:
     sp.run(["./miniwm-remote", "input", event], env=wm.env, check=True, timeout=4)
     assert state()["tv"]["quick"] and state()["tv"]["cursorHidden"]
     key("back")
-    assert not state()["tv"]["cursorHidden"]
+    assert state()["tv"]["cursorHidden"]
     assert not state()["tv"]["quick"] and not state()["tv"]["menu"]
     def keys(seq):
         for button in seq.split():
@@ -154,7 +154,7 @@ with session as wm:
     assert json.loads((wm.root / "miniwm/tv.json").read_text()) == prefs
     keys("home")
     assert state()["tv"]["menu"] and len(state()["windows"]) == 1
-    print("Guide never closes windows, centered QR decodes on app and Home, wallpaper preview and preferences: ok")
+    print("Guide navigation preserves windows, centered QR decodes on app and Home, wallpaper preview and preferences: ok")
 
 with Session("bind Super+b tv\n", tv=True) as wm:
     key("ok")
