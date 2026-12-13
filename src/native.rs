@@ -6,6 +6,7 @@
     improper_ctypes,
     unused_imports,
     clashing_extern_declarations,
-    unknown_lints
+    unknown_lints,
+    unnecessary_transmutes
 )]
 include!(concat!(env!("OUT_DIR"), "/ffi.rs"));

@@ -329,7 +329,7 @@ impl Config {
                         items.push((name.trim().into(), cmd.trim().into()));
                     }
                     "startup" => {
-                        c.startup = Some(if word(v).0 == "terminal" {
+                        c.startup = Some(if v == "tv" || word(v).0 == "terminal" {
                             Action::parse(v)?
                         } else {
                             Action::Exec(v.into())

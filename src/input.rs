@@ -669,7 +669,8 @@ mod tests {
             }
             for _ in 0..100 {
                 (*a).update();
-                if dir.join("result").exists() {
+                // The shell creates the file before echo writes the line.
+                if fs::read_to_string(dir.join("result")).is_ok_and(|s| s.ends_with('\n')) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));

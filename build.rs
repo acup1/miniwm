@@ -5,6 +5,8 @@ fn pkg(flag: &str) -> String {
         .arg(flag)
         .args([
             "wlroots-0.18",
+            "libdrm",
+            "pixman-1",
             "wayland-server",
             "xkbcommon",
             "vterm",

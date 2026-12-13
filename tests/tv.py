@@ -2,15 +2,15 @@ from session import Session
 import json
 import time
 
-with Session("tv-app Цветок | exec weston-flower\nbind Super+b tv\n") as wm:
+with Session("startup tv\ntv-app Цветок | exec weston-flower\nbind Super+b tv\n") as wm:
     def state():
         return json.loads(wm.ctl("state"))
 
     def key(k):
         wm.ctl("tv-key " + k)
 
-    key("home")
     assert state()["tv"]["menu"]
+    key("home")
     assert wm.capture().getpixel((250, 220)) == (143, 230, 212)
     key("down")
     assert state()["tv"]["selection"] == 2

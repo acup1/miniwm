@@ -12,7 +12,35 @@ Wayland-композитор для Linux на Rust и wlroots 0.18. Терми�
 
 ![Обзор рабочих столов miniWM](examples/desktops.png)
 
-## Сборка
+## Сборка через Nix
+
+Поддерживаются Linux x86_64 и aarch64. Из корня репозитория выполните
+
+```sh
+nix build path:.
+./result/bin/miniwm --check -c miniwm.conf
+WLR_BACKENDS=wayland ./result/bin/miniwm -c examples/desktop.conf
+```
+
+Для старого интерфейса доступна команда `nix-build`. Оба варианта используют
+один `flake.lock`. Явный путь `path:.` работает и с версиями libgit2, которые
+не умеют читать Git-репозитории с объектами SHA-256. В `result/bin` находятся
+`miniwm` и `miniwm-remote`, в `result/share/miniwm` — конфиги и примеры.
+Для запуска без ссылки `result` используйте `nix run path:.` или
+`nix run 'path:.#remote' -- --help`.
+
+```sh
+nix develop path:.
+make check
+exit
+nix flake check path:.
+```
+
+Пакет собирается по Cargo.lock с wlroots 0.18.3, системными библиотеками и
+плагинами GStreamer из Nix. Проверка flake запускает установленные программы
+на виртуальных выходах Wayland. На macOS для сборки нужен Linux-хост или ВМ.
+
+## Сборка через Make
 
 Проверено в Debian 13 (trixie), Rust 1.85 и wlroots 0.18.2. Cargo скачивает пакет `serde_json` по Cargo.lock.
 Для отрисовки и работы с устройствами используются системные библиотеки. `bindgen` генерирует привязки к их заголовкам во время
@@ -20,7 +48,7 @@ Wayland-композитор для Linux на Rust и wlroots 0.18. Терми�
 
 ```sh
 sudo apt install build-essential pkg-config rustc cargo bindgen ca-certificates libglib2.0-bin libclang-dev \
-  libwlroots-0.18-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
+  libwlroots-0.18-dev libdrm-dev libpixman-1-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
   libvterm-dev libpango1.0-dev libgdk-pixbuf-2.0-dev fonts-dejavu-mono procps \
   libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-alsa
@@ -254,7 +282,8 @@ env = { XDG_RUNTIME_DIR = "/run/user/1000" }
 
 ## ТВ и пульт
 
-`Super + B` открывает ТВ-меню. Стрелки выбирают плитку, Enter запускает её.
+`Super + B` открывает ТВ-меню. Строка `startup tv` в конфиге открывает его
+сразу после входа. Стрелки выбирают плитку, Enter запускает её.
 Назад из приложения возвращает меню, повторное нажатие завершает ТВ-режим.
 С клавиатуры доступны Escape и аппаратная клавиша Back. Каждый обычный
 клиент получает отдельный временный стол. После выхода прежние окна возвращаются
@@ -420,7 +449,7 @@ docker run --rm --init -v "$PWD:/src:ro" debian:trixie-slim sh -ec '
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential pkg-config rustc cargo bindgen ca-certificates libglib2.0-bin libclang-dev libwlroots-0.18-dev \
-    libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvterm-dev \
+    libdrm-dev libpixman-1-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvterm-dev \
     libpango1.0-dev libgdk-pixbuf-2.0-dev fonts-dejavu-mono procps \
     libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     gstreamer1.0-tools weston grim python3-pil xcursor-themes
