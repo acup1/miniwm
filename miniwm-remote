@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Opt-in miniWM TV remotes. Standard library only, Linux AF_UNIX."""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import os
+import re
+import struct
+import time
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+
+KEYS = {"home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit"}
+
+
+def send(key):
+    if key not in KEYS:
+        raise ValueError("invalid TV button")
+    exchange("tv-key " + key)
+
+
+def exchange(command):
+    name = os.environ.get("WAYLAND_DISPLAY")
+    root = os.environ.get("XDG_RUNTIME_DIR")
+    if not name or "/" in name or not root:
+        raise OSError("Set WAYLAND_DISPLAY and XDG_RUNTIME_DIR for the miniWM session")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        client.settimeout(2)
+        client.bind("")  # Linux autobind in the abstract namespace
+        client.connect(os.path.join(root, name + ".miniwm"))
+        client.send(command.encode())
+        result = client.recv(65536)
+        if result.startswith(b"error:"):
+            raise ValueError("TV command unavailable")
+        return result
+
+
+PAGE = """<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101722"><title>miniWM · Пульт</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100svh;display:grid;place-items:center;
+background:linear-gradient(145deg,#122432,#121322);color:#e2ebf5;font:16px system-ui}
+main{width:min(92vw,400px);padding:20px 10px max(20px,env(safe-area-inset-bottom))}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+strong{font-size:23px}span{color:#8fe6d4}small{color:#b4c3d9}
+button{color:inherit;background:#283344;border:1px solid #37465b;border-radius:22px;
+font:600 16px system-ui;min-height:58px;flex:1;touch-action:manipulation;user-select:none}
+button:active{background:#465979;transform:scale(.94)}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);
+gap:6px;aspect-ratio:1;width:min(100%,47svh);margin:24px auto;
+border-radius:50%;background:#1f2938;box-shadow:0 12px 30px #040b152a;padding:5%}
+.pad button{border:0;font-size:30px;background:transparent;border-radius:50%;min-height:0}
+.pad button:active{background:#344258}.pad button[data-k=ok]{background:#8fe6d4;color:#102529;font-size:22px}
+.row{margin-top:24px}footer{margin-top:20px}footer button{color:#c4b8ff;background:transparent;min-height:46px}
+nav{display:flex;gap:4px;padding:4px;background:#1f2938;border-radius:20px;margin-top:22px}
+nav button{background:transparent;min-height:42px;border:0;border-radius:16px;font-size:15px}
+.chosen{background:#364658;color:#8fe6d4}
+#items{height:min(62svh,540px);overflow:auto}#items div{display:flex;gap:8px;margin-bottom:10px}
+#items button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 12px}
+#items .close{flex:0 0 58px;color:#ffaea1;font-size:26px}
+#items .active{border-color:#8fe6d4}h3{font-size:15px;color:#b4c3d9}
+</style>
+<main><header><strong>miniWM <span>/ TV</span></strong><small id="state" role="status">Пульт</small></header>
+<nav><button class="chosen">Пульт</button><button>Запуск</button><button>Окна</button></nav>
+<section id="keys"><div class="row"><button data-k="back">↶ Назад</button><button data-k="home">⌂ Главная</button></div>
+<div class="pad"><i></i><button aria-label="Вверх" data-k="up">↑</button><i></i>
+<button aria-label="Влево" data-k="left">←</button><button data-k="ok">OK</button>
+<button aria-label="Вправо" data-k="right">→</button><i></i><button aria-label="Вниз" data-k="down">↓</button></div>
+<div class="row"><button data-k="play">▶  /  Ⅱ</button><button data-k="stop">■  Esc</button></div>
+<footer><button data-k="exit">Выйти из ТВ</button></footer></section><section id='items' hidden></section></main>
+<script>
+const statusLine = document.querySelector('#state');
+const token = location.hash.slice(1) || sessionStorage.getItem('miniWM');
+if (token) {sessionStorage.setItem('miniWM', token); history.replaceState(null, '', '/')}
+else statusLine.textContent='Нужна ссылка с ключом';
+const tabs=[...document.querySelectorAll("nav button")];
+const items=document.querySelector('#items');
+let queue=Promise.resolve(),current=0,previous='';
+async function request(path,body) {
+ if(!token) return;
+ try {
+  const r=await fetch(path,{method:'POST',headers:{Authorization:'Bearer '+token},
+      body,signal:AbortSignal.timeout(3500)});
+  statusLine.textContent=r.ok?'✓  miniWM':r.status===403?'Неверная ссылка':'Недоступно';
+  if(r.ok && body==='list') return await r.json();
+  if(r.ok && navigator.vibrate)navigator.vibrate(12);
+ } catch(e) {statusLine.textContent='Нет связи'}
+}
+function group(title,values,verb) {
+ const heading=document.createElement('h3');
+ heading.textContent=title;
+ items.append(heading);
+ for (const value of values) {
+  const row=document.createElement('div');
+  const button=document.createElement('button');
+  button.textContent=value.title;
+  if(value.active)button.className='active';
+  button.onclick=async()=>{await request('/remote',verb+' '+value.id); if(verb!=='run')show(0)};
+  row.append(button);
+  if(verb==='focus'){
+   const close=document.createElement('button');
+   close.className='close';
+   close.textContent='×';
+   close.setAttribute('aria-label','Закрыть '+value.title);
+   close.onclick=async()=>{
+    if(confirm('Закрыть «'+value.title+'»?')){await request('/remote','close '+value.id);refresh()}
+   };
+   row.append(close);
+  }
+  items.append(row);
+ }
+}
+async function refresh(){
+ if(!current || document.hidden)return;
+ const data=await request('/remote','list');
+ if(!current || !data)return;
+ const key=current+JSON.stringify(data);
+ if(key===previous)return;
+ previous=key;
+ items.replaceChildren();
+ if(current===2)group(data.windows.length?'Открытые окна':'Нет открытых окон',data.windows,'focus');
+ else {
+  if(data.apps.length)group('Приложения',data.apps,'launch');
+  if(data.commands.length)group('Команды',data.commands,'run');
+  if(!data.commands.length && !data.apps.length)items.textContent='Добавьте tv-app или tv-command в конфиг miniWM';
+ }
+}
+function show(index){
+ current=index;
+ previous='';
+ tabs.forEach((b,i)=>b.classList.toggle('chosen',i===index));
+ document.querySelector('#keys').hidden=index!==0;
+ items.hidden=index===0;
+ refresh();
+}
+tabs.forEach((b,i)=>b.onclick=()=>show(i));
+document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{queue=queue.then(()=>request('/key',b.dataset.k))});
+setInterval(refresh,2000);
+</script></html>""".encode()
+
+
+class Remote(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # never log pairing data
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+
+    def reply(self, status, data=b""):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json" if self.path == "/remote" else "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path != "/":
+            return self.reply(404)
+        self.reply(200, PAGE)
+
+    def do_POST(self):
+        if self.path not in ("/key", "/remote"):
+            return self.reply(404)
+        auth = self.headers.get("Authorization", "").encode("latin-1")
+        if not secrets.compare_digest(auth, self.server.auth):
+            return self.reply(403)
+        if self.headers.get("Origin", self.server.origin) != self.server.origin:
+            return self.reply(403)
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= n <= 40 or "Transfer-Encoding" in self.headers:
+                return self.reply(400)
+            raw = self.rfile.read(n)
+            key = raw.decode("ascii")
+            if len(raw) != n or (self.path == "/key" and key not in KEYS):
+                return self.reply(400)
+        except ValueError:
+            return self.reply(400)
+        try:
+            if self.path == "/remote":
+                if not re.fullmatch(r"list|(?:run|launch|focus|close) [0-9]{1,20}", key):
+                    return self.reply(400)
+                result = exchange("remote " + key)
+                if key == "list":
+                    return self.reply(200, result)
+            else:
+                send(key)
+        except (ValueError, OSError):
+            return self.reply(409)
+        self.reply(204)
+
+
+def web(args):
+    addr = ipaddress.IPv4Address(args.listen)
+    if not any(addr in ipaddress.ip_network(net) for net in
+               ("127.0.0.0/8", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")):
+        raise ValueError("use loopback or a specific private LAN IPv4 address")
+    with ThreadingHTTPServer((str(addr), args.port), Remote) as server:
+        server.origin = f"http://{addr}:{server.server_port}"
+        secret = secrets.token_urlsafe(24)
+        server.auth = ("Bearer " + secret).encode()
+        link = server.origin + "/#" + secret
+        print(link, flush=True)
+        if sys.stdout.isatty() and shutil.which("qrencode"):
+            subprocess.run(["qrencode", "-t", "ANSIUTF8"], input=link.encode(), check=False)
+        server.serve_forever()
+
+
+# Linux input-event-codes.h. Only non-text navigation and media buttons.
+BUTTONS = {
+    103: "up", 108: "down", 105: "left", 106: "right",
+    28: "ok", 96: "ok", 352: "ok", 353: "ok", 1: "back", 158: "back",
+    102: "home", 172: "home", 139: "home", 164: "play", 207: "play", 166: "stop",
+    544: "up", 545: "down", 546: "left", 547: "right",
+    304: "ok", 305: "back", 307: "play", 308: "stop",
+    314: "exit", 315: "home", 316: "home",
+}
+EVENT = struct.Struct("@llHHi")
+CEC = {
+    0x00: "ok", 0x01: "up", 0x02: "down", 0x03: "left", 0x04: "right",
+    0x09: "home", 0x0a: "home", 0x0d: "back", 0x44: "play", 0x45: "stop",
+    0x46: "play", 0x71: "home", 0x72: "exit",
+}
+
+
+def press(key):
+    try:
+        send(key)
+    except ValueError:
+        # Navigation stays inert outside TV mode. The Home button activates it.
+        pass
+
+
+def evdev(args):
+    with open(args.device, "rb", buffering=0) as source:
+        if args.grab:
+            import fcntl
+            # EVIOCGRAB on Linux x86_64/aarch64. Released by closing the fd.
+            fcntl.ioctl(source, 0x40044590, 1)
+        while event := source.read(EVENT.size):
+            _, _, kind, code, value = EVENT.unpack(event)
+            if kind == 1 and (value == 1 or (value == 2 and code in (103, 105, 106, 108))):
+                if key := BUTTONS.get(code):
+                    press(key)
+            elif kind == 3 and code in (16, 17) and value:
+                pair = ("left", "right") if code == 16 else ("up", "down")
+                press(pair[value > 0])
+
+
+def cec_lines(lines):
+    last, stamp = None, 0
+    for line in lines:
+        if "ERROR:" in line:
+            print(line.strip(), file=sys.stderr)
+        match = re.search(r"key pressed: .*?\(([0-9a-f]{1,2})[,)]", line, re.I)
+        if not match:
+            continue
+        key = CEC.get(int(match[1], 16))
+        now = time.monotonic()
+        # libCEC can emit two debug messages for the same key press.
+        if key and (last != key or now - stamp > .10):
+            press(key)
+            last, stamp = key, now
+
+
+def cec(args):
+    if args.stdin:
+        return cec_lines(sys.stdin)
+    cmd = ["cec-client", "-d", "17", "-t", "p", "-o", "miniWM"]
+    if args.adapter:
+        cmd.append(args.adapter)
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, errors="replace", stderr=subprocess.STDOUT) as proc:
+        try:
+            cec_lines(proc.stdout)
+            if proc.wait() != 0:
+                raise OSError("cec-client stopped, check cec-client -l")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(required=True)
+    http = modes.add_parser("web", help="paired HTTP remote on trusted LAN")
+    http.add_argument("--listen", default="127.0.0.1")
+    http.add_argument("--port", type=int, default=8791)
+    http.set_defaults(run=web)
+    device = modes.add_parser("input", help="gamepad or dedicated Bluetooth remote via Linux evdev")
+    device.add_argument("device", help="/dev/input/by-id/...-event-joystick or /dev/input/eventN")
+    device.add_argument("--grab", action="store_true", help="exclusive use of this remote until exit")
+    device.set_defaults(run=evdev)
+    hdmi = modes.add_parser("cec", help="HDMI-CEC via libCEC")
+    hdmi.add_argument("--adapter", help="CEC port from cec-client -l")
+    hdmi.add_argument("--stdin", action="store_true", help="consume debug log of an existing cec-client")
+    hdmi.set_defaults(run=cec)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (ValueError, OSError) as exc:
+        sys.exit(f"miniwm-remote: {exc}")
