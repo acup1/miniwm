@@ -28,3 +28,42 @@ DEBUG: [5] key pressed: down (2, 0)
     sp.run(["./miniwm-remote", "cec", "--stdin"], input=log, text=True, env=wm.env, check=True, timeout=4)
     assert tv()["selection"] == 1
     print("replayed gamepad and remote input_event records + libCEC debug messages: ok")
+
+# Use a real Wayland client and check the button press and release on its seat.
+import time
+with Session('tv-app Flower | WAYLAND_DEBUG=client weston-flower 2>"$HOME/wayland.log"\n', tv=True) as wm:
+    def pointer():
+        return tv()["pointer"]
+
+    events((3, 0, 32000))
+    assert pointer() is None
+    events((1, 304, 1))
+    for _ in range(150):
+        if not tv()["menu"]:
+            break
+        time.sleep(.025)
+    assert not tv()["menu"]
+    events((3, 0, 800), (3, 1, -700))
+    assert pointer() is None
+    events((3, 0, 28000))
+    first = pointer()
+    assert first
+    events((3, 1, 32000))
+    second = pointer()
+    assert second["y"] > first["y"]
+    for _ in range(20):
+        pt = pointer()
+        dx, dy = [max(-90, min(90, goal - pt[axis])) for axis, goal in (("x", 80), ("y", 80))]
+        wm.ctl(f"tv-pointer move {dx} {dy}")
+        if abs(dx)+abs(dy) < 1:
+            break
+    events((1, 304, 1))
+    time.sleep(.1)
+    trace = (wm.root / "wayland.log").read_text()
+    assert any("wl_pointer" in l and ".button(" in l and "272, 1" in l for l in trace.splitlines()), trace[-600:]
+    assert any("wl_pointer" in l and ".button(" in l and "272, 0" in l for l in trace.splitlines())
+    events((3,16,1))
+    assert pointer() is None
+    events((1,316,1), (3,0,32000))
+    assert tv()["quick"] and pointer() is None
+    print("Left stick dead zone, X/Y movement, seat click, D-pad and Guide guard: ok")

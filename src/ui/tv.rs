@@ -4,6 +4,7 @@ use super::*;
 pub struct Tv {
     pub enabled: bool,
     pub dedicated: bool,
+    pub pointer_view: Option<usize>,
     pub audio: Option<std::process::Child>,
     pub quick: Option<super::quick::Menu>,
     apps: Vec<apps::Application>,
@@ -296,6 +297,7 @@ impl App {
         }
     }
     pub unsafe fn tv_key(&mut self, key: &str) -> Result<(), String> {
+        self.ui.tv.pointer_view = None;
         self.repeat = None;
         if key == "pair" {
             let command = self.cfg.tv_pair.clone().ok_or("pairing unavailable")?;

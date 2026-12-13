@@ -250,6 +250,9 @@ impl App {
         self.select(self.focus);
     }
     pub fn select(&mut self, id: usize) {
+        if self.focus != id {
+            self.ui.tv.pointer_view = None;
+        }
         if let Some(v) = self.view(id) {
             if v.panel.is_some() {
                 self.desks.output = 1;
@@ -960,7 +963,16 @@ impl App {
                 "bounds":v.filter(|v|v.tile.visible).map(|v|rect(v.tile.target))})
             })
             .collect();
-        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
+        let pointer = self
+            .ui
+            .tv
+            .pointer_view
+            .filter(|&id| id == self.focus)
+            .map(|_| unsafe {
+                let c = &*self.host.cursor;
+                json!({"x":c.x,"y":c.y})
+            });
+        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"pointer":pointer,"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
             "fullscreen":self.full,"outputs":outputs,"desktops":desktops,"windows":windows,"panels":panels})
     }
     fn status(&self) -> String {

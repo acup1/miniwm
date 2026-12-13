@@ -389,7 +389,8 @@ impl Config {
                 return Err(format!("line {i}: unknown panel '{name}'"));
             }
         }
-        if c.binds.is_empty() && c.panels.is_empty() && c.startup.is_none() {
+        if c.binds.is_empty() && c.panels.is_empty() && c.startup.is_none() && c.tv_apps.is_empty()
+        {
             return Err("empty config".into());
         }
         Ok(c)

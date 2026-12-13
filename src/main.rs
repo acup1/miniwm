@@ -89,6 +89,9 @@ fn stamp(path: &Path) -> Option<(u64, i64, i64)> {
         .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
 }
 unsafe fn request(app: &mut App, path: &Path, line: &str) -> Result<String, String> {
+    if let Some(cmd) = line.strip_prefix("tv-pointer ") {
+        return app.tv_pointer(cmd);
+    }
     if let Some(cmd) = line.strip_prefix("remote ") {
         return app.remote_request(cmd);
     }

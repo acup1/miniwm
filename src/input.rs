@@ -517,6 +517,75 @@ impl App {
         }
         false
     }
+    // Local gamepad events use the compositor seat, with no global uinput
+    // device and no effect on a different seat or desktop.
+    pub unsafe fn tv_pointer(&mut self, command: &str) -> Result<String, String> {
+        let tv = &self.ui.tv;
+        let active = tv.enabled
+            && !tv.open
+            && tv.quick.is_none()
+            && self.ui.help.is_none()
+            && self.ui.overview.is_none()
+            && self.view(self.focus).is_some_and(|v| {
+                v.window()
+                    && !v.top.is_null()
+                    && !v.label().to_ascii_lowercase().contains("moonlight")
+            });
+        if command == "accept" && (!active || tv.pointer_view != Some(self.focus)) {
+            return self.execute(crate::config::Action::TvKey("ok".into()));
+        }
+        if !active {
+            return Ok("inactive\n".into());
+        }
+        let mut ts = std::mem::zeroed();
+        clock_gettime(CLOCK_MONOTONIC as _, &mut ts);
+        let now = (ts.tv_sec * 1000 + ts.tv_nsec / 1000000) as u32;
+        let seat = self.host.seat;
+        match command {
+            "accept" | "click" => {
+                if self.pointer(now) != self.focus
+                    || (*seat).pointer_state.focused_surface.is_null()
+                {
+                    return Ok("inactive\n".into());
+                }
+                for state in [
+                    WL_POINTER_BUTTON_STATE_PRESSED,
+                    WL_POINTER_BUTTON_STATE_RELEASED,
+                ] {
+                    wlr_seat_pointer_notify_button(seat, now, 272, state);
+                    wlr_seat_pointer_notify_frame(seat);
+                }
+            }
+            _ => {
+                let (dx, dy) = command
+                    .strip_prefix("move ")
+                    .and_then(|v| v.split_once(' '))
+                    .ok_or("expected move X Y")?;
+                let delta = |v: &str| {
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite() && n.abs() <= 96.)
+                        .ok_or("invalid cursor delta")
+                };
+                let (dx, dy) = (delta(dx)?, delta(dy)?);
+                let Some(output) = self.host.outputs.get(self.desks.output - 1) else {
+                    return Ok("inactive\n".into());
+                };
+                let r = output.rect;
+                if r.w <= 0 || r.h <= 0 {
+                    return Ok("inactive\n".into());
+                }
+                let c = self.host.cursor;
+                let x = ((*c).x + dx).clamp(r.x as f64, (r.x + r.w - 1) as f64);
+                let y = ((*c).y + dy).clamp(r.y as f64, (r.y + r.h - 1) as f64);
+                wlr_cursor_warp_closest(c, null_mut(), x, y);
+                self.ui.tv.pointer_view = Some(self.focus);
+                self.pointer(now);
+                wlr_seat_pointer_notify_frame(seat);
+            }
+        }
+        Ok("ok\n".into())
+    }
     pub unsafe fn pointer(&mut self, time: u32) -> usize {
         let h = &self.host;
         let cur = h.cursor;
@@ -530,7 +599,11 @@ impl App {
                 surface = (*ss).surface
             }
         }
-        if self.ui.help.is_some() || self.ui.overview.is_some() || self.ui.tv.open {
+        if self.ui.help.is_some()
+            || self.ui.overview.is_some()
+            || self.ui.tv.open
+            || self.ui.tv.quick.is_some()
+        {
             surface = null_mut();
         }
         if !surface.is_null() {
@@ -550,7 +623,12 @@ impl App {
         } else {
             (*node).data as usize
         };
-        if time != 0 && self.ui.help.is_none() && self.ui.overview.is_none() && !self.ui.tv.open {
+        if time != 0
+            && self.ui.help.is_none()
+            && self.ui.overview.is_none()
+            && !self.ui.tv.open
+            && self.ui.tv.quick.is_none()
+        {
             self.term_mouse(id, 0, false);
         }
         id

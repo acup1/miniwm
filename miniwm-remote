@@ -3,6 +3,8 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
+import math
+import select
 import os
 import re
 import struct
@@ -242,17 +244,60 @@ def press(key):
         pass
 
 
+def stick_axis(source, axis):
+    # EVIOCGABS returns value, minimum, maximum, fuzz, flat and resolution.
+    import fcntl
+    try:
+        info = fcntl.ioctl(source, 0x80184540 + axis, bytes(24))
+        _, low, high, _, flat, _ = struct.unpack("@6i", info)
+    except OSError:
+        low, high, flat = -32768, 32767, 0  # replayed input_event stream
+    span = max(1, (high - low) / 2)
+    return (low + high) / 2, span, min(.8, max(.18, flat / span))
+
+
 def evdev(args):
     with open(args.device, "rb", buffering=0) as source:
         if args.grab:
             import fcntl
             # EVIOCGRAB on Linux x86_64/aarch64. Released by closing the fd.
             fcntl.ioctl(source, 0x40044590, 1)
-        while event := source.read(EVENT.size):
+        axes = [stick_axis(source, i) for i in (0, 1)]
+        x, y = 0., 0.
+        dead = max(a[2] for a in axes)
+        tick = 1 / 60
+        due = time.monotonic()
+        while True:
+            # Sustain motion while held even when evdev reports no changes.
+            magnitude = math.hypot(x, y)
+            now = time.monotonic()
+            if magnitude > dead and now >= due:
+                ratio = (min(1., magnitude) - dead) / (1 - dead)
+                step = (42 + 1400 * ratio ** 2) * tick / magnitude
+                exchange(f"tv-pointer move {x * step:.3f} {y * step:.3f}")
+                due = now + tick
+            timeout = max(0., due - time.monotonic()) if magnitude > dead else None
+            if not select.select([source], [], [], timeout)[0]:
+                continue
+            event = source.read(EVENT.size)
+            if len(event) != EVENT.size:
+                break
             _, _, kind, code, value = EVENT.unpack(event)
             if kind == 1 and (value == 1 or (value == 2 and code in (103, 105, 106, 108))):
-                if key := BUTTONS.get(code):
+                if code in (304, 317):
+                    try:
+                        exchange("tv-pointer accept" if code == 304 else "tv-pointer click")
+                    except ValueError:
+                        pass
+                elif key := BUTTONS.get(code):
                     press(key)
+            elif kind == 3 and code in (0, 1) and not args.no_pointer:
+                center, span, _ = axes[code]
+                amount = max(-1., min(1., (value - center) / span))
+                if code == 0:
+                    x = amount
+                else:
+                    y = amount
             elif kind == 3 and code in (16, 17) and value:
                 pair = ("left", "right") if code == 16 else ("up", "down")
                 press(pair[value > 0])
@@ -301,6 +346,7 @@ def main():
     device = modes.add_parser("input", help="gamepad or dedicated Bluetooth remote via Linux evdev")
     device.add_argument("device", help="/dev/input/by-id/...-event-joystick or /dev/input/eventN")
     device.add_argument("--grab", action="store_true", help="exclusive use of this remote until exit")
+    device.add_argument("--no-pointer", action="store_true", help="ignore left-stick pointer input")
     device.set_defaults(run=evdev)
     hdmi = modes.add_parser("cec", help="HDMI-CEC via libCEC")
     hdmi.add_argument("--adapter", help="CEC port from cec-client -l")
