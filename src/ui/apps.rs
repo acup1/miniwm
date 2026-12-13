@@ -8,6 +8,7 @@ pub(super) struct Application {
     pub icon: String,
     pub action: Action,
     pub aliases: Vec<String>,
+    pub game: bool,
 }
 impl Application {
     pub fn matches(&self, id: &str) -> bool {
@@ -63,6 +64,7 @@ pub(super) fn catalog(pins: &[(String, String)], english: bool) -> Vec<Applicati
                 name: name.clone(),
                 icon: exe.clone(),
                 aliases: vec![exe],
+                game: false,
                 action: Action::Exec(cmd.clone()),
             }
         };
@@ -159,6 +161,7 @@ fn localized(english: bool) -> Vec<Application> {
                     icon,
                     action,
                     aliases,
+                    game: value("Categories=").is_some_and(|s| s.split(';').any(|v| v == "Game")),
                 });
             }
         }

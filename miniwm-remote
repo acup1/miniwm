@@ -251,8 +251,9 @@ BUTTONS = {
     102: "home", 172: "home", 139: "menu", 164: "play", 207: "play", 166: "stop",
     544: "up", 545: "down", 546: "left", 547: "right",
     304: "ok", 305: "back", 307: "play", 308: "stop",
-    314: "select", 315: "start", 316: "menu",
+    314: "select", 315: "start",
 }
+BTN_MODE = 316  # Guide
 EVENT = struct.Struct("@llHHi")
 CEC = {
     0x00: "ok", 0x01: "up", 0x02: "down", 0x03: "left", 0x04: "right",
@@ -351,13 +352,20 @@ def evdev(args):
                 if len(event) != EVENT.size:
                     break
                 _, _, kind, code, value = EVENT.unpack(event)
-                if kind == 1 and code == held and value == 0:
+                if kind == 0 and code == 3 and held is not None:  # SYN_DROPPED
+                    exchange("tv-hold pad cancel")
+                    held = None
+                elif kind == 1 and code == held and value == 0:
                     exchange("tv-hold pad up")
                     held = None
+                elif kind == 1 and code == BTN_MODE:
+                    if value == 1 and held != BTN_MODE:
+                        exchange("tv-hold pad guide")
+                        held, pulse = code, time.monotonic() + .15
                 elif kind == 1 and (value == 1 or (value == 2 and code in (103,105,106,108))):
                     if code in (28,96,304,352,353):
-                        if button("ok", code == 304).strip() == b"held":
-                            held, pulse = code, now + .15
+                        if held is None and button("ok", code == 304).strip() == b"held":
+                            held, pulse = code, time.monotonic() + .15
                     elif code == 317:
                         exchange("tv-pointer click")
                     elif key := BUTTONS.get(code):

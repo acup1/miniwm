@@ -21,6 +21,8 @@ use std::{
 
 pub struct View {
     pub id: usize,
+    pub pid: i32,
+    pub game: bool,
     pub slot: u32,
     other_slot: Option<u32>,
     pub floating: Option<Rect>,
@@ -156,8 +158,15 @@ impl App {
             },
         );
         (*tile.root).node.data = id as *mut _;
+        let mut pid = 0;
+        if !top.is_null() {
+            let client = (*(*(*top).base).client).client;
+            wl_client_get_credentials(client, &mut pid, null_mut(), null_mut());
+        }
         self.views.push(View {
             id,
+            pid,
+            game: false,
             top,
             tile,
             slot,
@@ -438,9 +447,9 @@ impl App {
             self.select(self.at_slot(self.active()).unwrap_or(0))
         }
         if self.ui.tv.enabled && !self.ui.tv.open {
-            if self.focus == 0 {
+            if self.focus == 0 && !self.ui.tv.waiting_for_game() {
                 self.ui.tv.open = true;
-            } else {
+            } else if self.focus != 0 {
                 self.full = true;
             }
         }
@@ -515,6 +524,13 @@ impl App {
         self.pointer(0);
     }
     pub unsafe fn update(&mut self) {
+        if self.ui.tv.switching.is_some()
+            && self.focus == 0
+            && !self.ui.tv.open
+            && !self.ui.tv.waiting_for_game()
+        {
+            self.arrange();
+        }
         self.expire_pointer();
         if self.tick_settings() || self.ui.tv.dirty || self.ui.refresh_due() {
             self.redraw_ui();
@@ -961,7 +977,7 @@ impl App {
                 "layout":desk.tiling.layout,"ratio":desk.tiling.ratio,"gap":desk.tiling.gap,"slots":slots}));
         }
         let windows:Vec<_>=self.views.iter().filter(|v|v.window()).map(|v|json!({
-            "id":v.id,"appId":v.label(),"maximized":v.maximized,"slot":v.slot,"visible":v.tile.visible,
+            "id":v.id,"appId":v.label(),"game":v.game,"maximized":v.maximized,"slot":v.slot,"visible":v.tile.visible,
             "bounds":v.tile.visible.then(||rect(v.tile.target)),"focused":self.focus==v.id
         })).collect();
         let panels: Vec<_> = self

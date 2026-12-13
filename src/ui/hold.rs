@@ -1,5 +1,5 @@
-//! Only an entry in Running apps can arm a long press. Pin the window ID so
-//! a client exiting, selection change or lost remote never closes its neighbour.
+//! Guide and Running apps share a hold threshold. Only a pinned window ID
+//! can receive a close request, even if a client exits or the selection moves.
 use super::*;
 const TAP: Duration = Duration::from_millis(300);
 const LIMIT: Duration = Duration::from_millis(1500);
@@ -54,9 +54,14 @@ impl Indicator {
         canvas.show(target);
     }
 }
+#[derive(Clone, Copy)]
+enum Target {
+    Guide { game: bool },
+    Window(usize),
+}
 pub(super) struct Hold {
     source: usize,
-    window: usize,
+    target: Target,
     since: Instant,
     last: Instant,
 }
@@ -92,12 +97,24 @@ impl App {
         let Some(h) = self.ui.tv.hold.take() else {
             return;
         };
-        if self.hold_target() != Some(h.window) {
+        let elapsed = h.since.elapsed();
+        let window = match h.target {
+            Target::Window(window) => window,
+            Target::Guide { game } => {
+                // Defer the menu until release so a long press never flashes Guide.
+                if elapsed >= LIMIT {
+                    self.remote("home");
+                } else if !game && !self.in_tv_game() {
+                    self.remote("menu");
+                }
+                return;
+            }
+        };
+        if self.hold_target() != Some(window) {
             return;
         }
-        let elapsed = h.since.elapsed();
         if elapsed >= LIMIT {
-            self.close_view(h.window);
+            self.close_view(window);
             self.arrange();
         } else if activate && elapsed < TAP {
             self.remote("ok")
@@ -106,24 +123,30 @@ impl App {
     // Source 1 is the evdev reader, 2 the web pad. Local keyboard devices
     // use their wlroots device identities and cancel on device destruction.
     pub unsafe fn hold_input(&mut self, source: usize, phase: &str) -> Result<String, String> {
-        if phase == "down" {
-            if let Some(window) = self.hold_target() {
-                if self.ui.tv.hold.is_none() {
-                    let now = Instant::now();
-                    self.ui.tv.hold = Some(Hold {
-                        source,
-                        window,
-                        since: now,
-                        last: now,
-                    });
+        if phase == "down" || (source == 1 && phase == "guide") {
+            let target = if phase == "guide" {
+                // Guide supersedes an unfinished close, including its animation.
+                Target::Guide {
+                    game: self.in_tv_game(),
                 }
-                return Ok("held\n".into());
-            }
-            return if source == 1 {
-                self.tv_pointer("accept")
+            } else if let Some(window) = self.hold_target() {
+                if self.ui.tv.hold.is_some() {
+                    return Ok("inactive\n".into());
+                }
+                Target::Window(window)
+            } else if source == 1 {
+                return self.tv_pointer("accept");
             } else {
-                self.execute(Action::TvKey("ok".into()))
+                return self.execute(Action::TvKey("ok".into()));
             };
+            let now = Instant::now();
+            self.ui.tv.hold = Some(Hold {
+                source,
+                target,
+                since: now,
+                last: now,
+            });
+            return Ok("held\n".into());
         }
         if !self.hold_source(source) {
             return Ok("inactive\n".into());
@@ -143,20 +166,30 @@ impl App {
         Ok("ok\n".into())
     }
     pub unsafe fn tick_hold(&mut self) {
-        if !self.ui.feedback.is_null() && self.ui.tv.hold.is_none() {
+        if !self.ui.feedback.is_null()
+            && !self
+                .ui
+                .tv
+                .hold
+                .as_ref()
+                .is_some_and(|h| matches!(h.target, Target::Window(_)))
+        {
             wlr_scene_node_set_enabled(&mut (*self.ui.feedback).node, false);
         }
         let Some(h) = self.ui.tv.hold.as_ref() else {
             return;
         };
         let native = h.source > 2;
-        if self.hold_target() != Some(h.window)
+        if matches!(h.target, Target::Window(id) if self.hold_target() != Some(id))
             || (!native && h.last.elapsed() > Duration::from_millis(900))
         {
             self.ui.tv.hold = None;
             if !self.ui.feedback.is_null() {
                 wlr_scene_node_set_enabled(&mut (*self.ui.feedback).node, false);
             }
+            return;
+        }
+        if matches!(h.target, Target::Guide { .. }) {
             return;
         }
         let elapsed = h.since.elapsed();

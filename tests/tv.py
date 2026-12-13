@@ -84,7 +84,7 @@ with session as wm:
     key("ok")
     assert state()["fullscreen"] and not state()["tv"]["menu"]
     event = wm.root / "guide"
-    event.write_bytes(struct.pack("@llHHi", 0, 0, 1, 316, 1))
+    event.write_bytes(b"".join(struct.pack("@llHHi", 0, 0, 1, 316, v) for v in (1, 0)))
     sp.run(["./miniwm-remote", "input", event], env=wm.env, check=True, timeout=4)
     assert state()["tv"]["quick"] and state()["tv"]["cursorHidden"]
     key("back")
@@ -118,7 +118,16 @@ with session as wm:
     assert panel()["page"] == "Windows"
     key("ok")
     assert len(state()["windows"]) == 1 and not state()["tv"]["menu"]
-    keys("menu down down down down right ok")
+    # Media spans both columns. The old Home slot cannot receive focus.
+    keys("menu down down down down right")
+    assert panel()["row"] == 6
+    key("ok")
+    assert panel()["page"] == "Media" and not state()["tv"]["menu"]
+    keys("back down right ok")
+    assert panel()["page"] == "Settings"
+    keys("back up up right down")
+    assert panel()["row"] == 6
+    key("home")
     assert state()["tv"]["menu"]
     qr()
     # Previously this exact sequence selected the destructive window action.
@@ -163,7 +172,7 @@ with Session("bind Super+b tv\n", tv=True) as wm:
     print("Dedicated TV, XDG apps and icons, Guide, switch, settings and empty list: ok")
 
 # A missing cairo_close_path used to leave both panels without a top rim.
-session = Session(tv=True)
+session = Session("bind Super+v split right\ntv-pair exec qrencode -s 8 -m 5 -o - https://example.invalid/test\n", tv=True)
 settings = session.root / "miniwm/tv.json"
 settings.parent.mkdir()
 settings.write_text(json.dumps({"glass": True, "wallpaper": "miniwm-aurora.png"}))
@@ -182,4 +191,14 @@ with session as wm:
             assert rim > outside + 40, (page, x, rim, outside)
         if page == "Guide":
             keys("down down down down down ok")
-    print("Liquid Glass top rim on Guide and Running apps: ok")
+    key("pair")
+    wait_for(lambda t: t["panel"]["qrReady"])
+    frame = wm.capture().crop((0, 0, 1280, 720))
+    for x in (480, 560, 640):
+        rim = sum(frame.getpixel((x, 115)))
+        outside = sum(frame.getpixel((x, 114)))
+        assert rim > outside + 40, (x, rim, outside)
+    path = wm.root / "glass-qr.png"
+    frame.save(path)
+    assert sp.check_output(["zbarimg", "-q", "--raw", path], text=True).strip() == "https://example.invalid/test"
+    print("Liquid Glass top rim on Guide, Running apps and scannable pairing code: ok")

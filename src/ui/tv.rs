@@ -20,9 +20,32 @@ pub struct Tv {
     pub open: bool,
     pub cursor: usize,
     pub launching: Option<Instant>,
+    // Moonlight may unmap its Qt window and open SDL on another Wayland
+    // connection. Only that process can resume an interrupted transition.
+    pub switching: Option<(i32, Instant)>,
     hits: Vec<(Rect, usize)>,
     numbers: Vec<u8>,
     origins: std::collections::HashMap<usize, u32>,
+}
+
+impl Tv {
+    pub fn waiting_for_game(&self) -> bool {
+        self.switching
+            .is_some_and(|(_, start)| start.elapsed() < Duration::from_secs(2))
+    }
+
+    fn game_id(&self, id: &str) -> bool {
+        let name = id.to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "moonlight"
+                | "com.moonlight_stream.moonlight"
+                | "steam"
+                | "com.valvesoftware.steam"
+                | "gamescope"
+        ) || name.starts_with("steam_app_")
+            || self.apps.iter().any(|a| a.game && a.matches(id))
+    }
 }
 
 struct Card {
@@ -31,6 +54,52 @@ struct Card {
     action: Action,
 }
 impl App {
+    pub fn in_tv_game(&self) -> bool {
+        let tv = &self.ui.tv;
+        tv.enabled
+            && !tv.open
+            && tv.quick.is_none()
+            && (tv.waiting_for_game() || self.view(self.focus).is_some_and(|v| v.game))
+    }
+
+    pub fn game_window(&self, id: usize) -> bool {
+        let tv = &self.ui.tv;
+        let Some(v) = self.view(id) else { return false };
+        tv.dedicated
+            && (tv.game_id(&v.label())
+                || (v.pid > 0
+                    && (self
+                        .views
+                        .iter()
+                        .any(|other| other.game && other.pid == v.pid)
+                        || tv.switching.is_some_and(|(pid, start)| {
+                            pid == v.pid && start.elapsed() < Duration::from_secs(60)
+                        }))))
+    }
+
+    pub fn tv_unmap(&mut self, id: usize) {
+        if self.focus != id {
+            return;
+        }
+        let mut next = 0;
+        if let Some(v) = self
+            .view(id)
+            .filter(|v| v.game && v.pid > 0 && !self.ui.tv.open)
+        {
+            let pid = v.pid;
+            next = self
+                .views
+                .iter()
+                .rev()
+                .find(|other| other.window() && other.pid == pid)
+                .map_or(0, |other| other.id);
+            if next == 0 {
+                self.ui.tv.switching = Some((pid, Instant::now()));
+            }
+        }
+        self.select(next);
+    }
+
     pub unsafe fn start_tv_session(&mut self) -> Result<(), String> {
         self.ui.tv.dedicated = true;
         self.ui.tv.prefs = preferences::Prefs::load();
@@ -54,6 +123,7 @@ impl App {
     }
     unsafe fn open_tv_app(&mut self, action: Action) -> Result<String, String> {
         self.hide_tv_pointer();
+        self.ui.tv.switching = None;
         self.ui.tv.hold = None;
         self.ui.tv.quick = None;
         if matches!(action, Action::Exec(_) | Action::DesktopFile(_)) {
@@ -344,6 +414,7 @@ impl App {
         }
     }
     pub unsafe fn tv_key(&mut self, key: &str) -> Result<(), String> {
+        self.ui.tv.switching = None;
         self.ui.tv.hold = None;
         self.hide_tv_pointer();
         self.ui.tv.pointer_view = None;

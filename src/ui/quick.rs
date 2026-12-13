@@ -28,6 +28,17 @@ enum Page {
 }
 use Page::*;
 
+// The two columns share an index for full-width controls (volume, brightness,
+// media). Navigation and hit testing use the same positions as painting.
+const GUIDE_GRID: [[usize; 2]; 7] = [[0, 0], [1, 1], [2, 3], [4, 5], [6, 6], [7, 8], [9, 10]];
+fn guide_cell(item: usize) -> (usize, usize) {
+    let line = GUIDE_GRID
+        .iter()
+        .position(|row| row.contains(&item))
+        .unwrap();
+    (line, usize::from(GUIDE_GRID[line][0] != item))
+}
+
 #[derive(Clone, PartialEq)]
 enum Item {
     Go(Page),
@@ -41,7 +52,6 @@ enum Item {
     Clock,
     English(bool),
     Wall(String),
-    Home,
     Window(usize),
     Device(&'static str, String),
     Join(String, bool),
@@ -117,6 +127,78 @@ impl tv::Tv {
     }
 }
 impl Menu {
+    unsafe fn paint_panel(&mut self, c: &Canvas, p: &Prefs, panel: Rect, s: f64) {
+        let Rect { x, y, w: pw, h: ph } = panel;
+        let px = |n: i32| (n as f64 * s).round() as i32;
+        let radius = px(34);
+        let preview = self.page == Wallpapers;
+        let glass = p.glass && pw >= 2 && ph >= 2;
+        if self.blurred.is_none() {
+            self.glass = None;
+            self.blurred = Some(Picture::blur(c, p.blur));
+        }
+        let sample = self.blurred.as_mut().unwrap();
+        if glass
+            && !self
+                .glass
+                .as_ref()
+                .is_some_and(|(r, light, _)| *r == panel && *light == p.light)
+        {
+            self.glass = Some((panel, p.light, sample.glass(c, panel, radius, p.light)));
+        }
+        c.color(
+            0x030713,
+            if preview {
+                0.12
+            } else if glass {
+                0.24
+            } else {
+                0.38
+            },
+        );
+        cairo_paint(c.cr);
+        if glass {
+            // A soft shadow separates the transparent rim from bright content.
+            for n in (1..=8).rev() {
+                let d = px(2 * n);
+                c.rounded(x - d, y + px(6) - d, pw + 2 * d, ph + 2 * d, radius + d);
+                c.color(0x020714, 0.04);
+                cairo_fill(c.cr);
+            }
+        }
+        c.rounded(x, y, pw, ph, radius);
+        cairo_save(c.cr);
+        cairo_clip(c.cr);
+        if glass {
+            self.glass.as_mut().unwrap().2.paint(c, panel, false);
+            let sheen = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
+            for (at, a) in [(0., 0.13), (0.36, 0.025), (0.73, 0.0), (1., 0.075)] {
+                cairo_pattern_add_color_stop_rgba(sheen, at, 1., 1., 1., a);
+            }
+            cairo_set_source(c.cr, sheen);
+            cairo_paint(c.cr);
+            cairo_pattern_destroy(sheen);
+        } else {
+            sample.paint(c, Rect::new(0, 0, c.r.w, c.r.h), false);
+            let bg = if p.light { 0xf3f6ff } else { 0x111726 };
+            c.color(bg, 0.87);
+            cairo_paint(c.cr);
+        }
+        cairo_restore(c.cr);
+        c.rounded(x, y, pw, ph, radius);
+        if glass {
+            let rim = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
+            for (at, a) in [(0., 0.88), (0.36, 0.25), (0.62, 0.10), (1., 0.66)] {
+                cairo_pattern_add_color_stop_rgba(rim, at, 1., 1., 1., a);
+            }
+            cairo_set_source(c.cr, rim);
+            cairo_pattern_destroy(rim);
+        } else {
+            c.color(0xffffff, 0.14);
+        }
+        cairo_set_line_width(c.cr, s.max(1.) * if glass { 1.25 } else { 1. });
+        cairo_stroke(c.cr);
+    }
     fn send(&mut self, op: &str, value: &str, secret: String) {
         if self.pending.len() >= 12 {
             return;
@@ -445,7 +527,6 @@ impl App {
                 mic(),
                 night(),
                 row(Media, tr("Медиа", "Media")),
-                Row::new(Home, tr("Домой", "Home"), ""),
                 row(Windows, tr("Открытые", "Running")),
                 row(Settings, settings),
                 if self.cfg.tv_pair.is_some() {
@@ -680,21 +761,17 @@ impl App {
         {
             let i = m.row;
             m.row = match (key, m.page) {
-                ("up", Guide) => match i {
-                    0 => 10,
-                    1 => 0,
-                    2 | 3 => 1,
-                    _ => i - 2,
-                },
-                ("down", Guide) => match i {
-                    0 => 1,
-                    1 => 2,
-                    10 | 11 => 0,
-                    _ => i + 2,
-                },
+                (_, Guide) => {
+                    let (line, col) = guide_cell(i);
+                    let height = GUIDE_GRID.len();
+                    match key {
+                        "up" => GUIDE_GRID[(line + height - 1) % height][col],
+                        "down" => GUIDE_GRID[(line + 1) % height][col],
+                        _ => GUIDE_GRID[line][1 - col],
+                    }
+                }
                 ("up", _) => (i + n - 1) % n,
-                ("down", _) => (i + 1) % n,
-                _ => i ^ 1,
+                _ => (i + 1) % n,
             };
             m.error = false;
             if m.page == Wallpapers {
@@ -784,7 +861,6 @@ impl App {
                     tv.gallery.request(&name)
                 }
             }
-            Home => return self.tv_key("home"),
             Window(id) => {
                 tv.quick = None;
                 tv.open = false;
@@ -852,16 +928,22 @@ impl App {
                 tv.gallery.paint(c, false)
             }
         }
-        let qr = m.page == Qr;
-        if qr {
-            let blur = m
-                .blurred
-                .get_or_insert_with(|| Picture::blur(c, p.blur.max(70)));
-            blur.paint(c, full, false);
-            c.color(0x040917, 0.42);
-            cairo_paint(c.cr);
+        if m.page == Qr {
+            let size = px(432).min(w.min(h) * 3 / 4);
+            if p.glass {
+                let side = size + 2 * px(28);
+                let panel = Rect::new((w - side) / 2, (h - side) / 2, side, side);
+                m.paint_panel(c, p, panel, s);
+            } else {
+                let blur = m
+                    .blurred
+                    .get_or_insert_with(|| Picture::blur(c, p.blur.max(70)));
+                blur.paint(c, full, false);
+                c.color(0x040917, 0.42);
+                cairo_paint(c.cr);
+            }
+            // Keep the code and its quiet zone out of the refraction pass.
             if let Some(code) = m.qr.as_mut() {
-                let size = px(432).min(w.min(h) * 3 / 4);
                 code.paint(
                     c,
                     Rect::new((w - size) / 2, (h - size) / 2, size, size),
@@ -892,78 +974,12 @@ impl App {
             w - pw - px(44)
         };
         let y = (h - ph) / 2;
-        let radius = px(34);
         let accent = ACCENTS[p.accent];
         let fg = if p.light { 0x151f31 } else { 0xf6f8ff };
-        let bg = if p.light { 0xf3f6ff } else { 0x111726 };
         let secondary = if p.light { 0x384459 } else { 0xcad3e6 };
         let preview = m.page == Wallpapers;
         let panel = Rect::new(x, y, pw, ph);
-        let glass = p.glass && pw >= 2 && ph >= 2;
-        if m.blurred.is_none() {
-            m.glass = None;
-            m.blurred = Some(Picture::blur(c, p.blur));
-        }
-        let sample = m.blurred.as_mut().unwrap();
-        if glass
-            && !m
-                .glass
-                .as_ref()
-                .is_some_and(|(r, light, _)| *r == panel && *light == p.light)
-        {
-            m.glass = Some((panel, p.light, sample.glass(c, panel, radius, p.light)));
-        }
-        c.color(
-            0x030713,
-            if preview {
-                0.12
-            } else if glass {
-                0.24
-            } else {
-                0.38
-            },
-        );
-        cairo_paint(c.cr);
-        if glass {
-            // A soft shadow separates the transparent rim from bright content.
-            for n in (1..=8).rev() {
-                let d = px(2 * n);
-                c.rounded(x - d, y + px(6) - d, pw + 2 * d, ph + 2 * d, radius + d);
-                c.color(0x020714, 0.04);
-                cairo_fill(c.cr);
-            }
-        }
-        c.rounded(x, y, pw, ph, radius);
-        cairo_save(c.cr);
-        cairo_clip(c.cr);
-        if glass {
-            m.glass.as_mut().unwrap().2.paint(c, panel, false);
-            let sheen = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
-            for (at, a) in [(0., 0.13), (0.36, 0.025), (0.73, 0.0), (1., 0.075)] {
-                cairo_pattern_add_color_stop_rgba(sheen, at, 1., 1., 1., a);
-            }
-            cairo_set_source(c.cr, sheen);
-            cairo_paint(c.cr);
-            cairo_pattern_destroy(sheen);
-        } else {
-            sample.paint(c, full, false);
-            c.color(bg, 0.87);
-            cairo_paint(c.cr);
-        }
-        cairo_restore(c.cr);
-        c.rounded(x, y, pw, ph, radius);
-        if glass {
-            let rim = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
-            for (at, a) in [(0., 0.88), (0.36, 0.25), (0.62, 0.10), (1., 0.66)] {
-                cairo_pattern_add_color_stop_rgba(rim, at, 1., 1., 1., a);
-            }
-            cairo_set_source(c.cr, rim);
-            cairo_pattern_destroy(rim);
-        } else {
-            c.color(0xffffff, 0.14);
-        }
-        cairo_set_line_width(c.cr, s.max(1.) * if glass { 1.25 } else { 1. });
-        cairo_stroke(c.cr);
+        m.paint_panel(c, p, panel, s);
         let inset = px(20);
         c.label(
             m.title(p),
@@ -1045,23 +1061,18 @@ impl App {
                     .take(if guide { rows.len() } else { count })
             {
                 let on = i == m.row;
-                let small = guide && i >= 2;
+                let (line, col) = if guide { guide_cell(i) } else { (i - start, 0) };
+                let small = guide && GUIDE_GRID[line][0] != GUIDE_GRID[line][1];
                 let width = if small {
                     (pw - 2 * inset - px(10)) / 2
                 } else {
                     pw - 2 * inset
                 };
-                let left = x
-                    + inset
-                    + if small && i % 2 == 1 {
-                        width + px(10)
-                    } else {
-                        0
-                    };
-                let top = y + px(if small {
-                    226 + ((i - 2) / 2) as i32 * 73
+                let left = x + inset + col as i32 * (width + px(10));
+                let top = y + px(if guide && line >= 2 {
+                    226 + (line as i32 - 2) * 73
                 } else {
-                    82 + (i - start) as i32 * if guide { 72 } else { 68 }
+                    82 + line as i32 * if guide { 72 } else { 68 }
                 });
                 let height = px(if guide { 64 } else { 60 });
                 m.hits
@@ -1102,40 +1113,7 @@ impl App {
                 } else {
                     width - px(191)
                 };
-                let icon = if row.item == Home {
-                    // Draw the house directly so it also works without a symbol font.
-                    c.color(ink, 1.);
-                    cairo_new_path(c.cr);
-                    for (dx, dy) in [
-                        (0, 0),
-                        (11, -10),
-                        (22, 0),
-                        (19, 0),
-                        (19, 10),
-                        (13, 10),
-                        (13, 3),
-                        (9, 3),
-                        (9, 10),
-                        (3, 10),
-                        (3, 0),
-                    ] {
-                        cairo_line_to(c.cr, (left + px(18 + dx)) as _, (cy + px(dy)) as _);
-                    }
-                    cairo_close_path(c.cr);
-                    cairo_fill(c.cr);
-                    px(32)
-                } else {
-                    0
-                };
-                c.label(
-                    &row.name,
-                    left + px(18) + icon,
-                    cy,
-                    label_w - icon,
-                    px(18),
-                    ink,
-                    false,
-                );
+                c.label(&row.name, left + px(18), cy, label_w, px(18), ink, false);
                 if row.item == Accent {
                     for (n, color) in ACCENTS.iter().enumerate() {
                         let cx = left + width - px(162 - n as i32 * 32);

@@ -54,7 +54,7 @@
           ln -s ${wm}/bin/{miniwm,miniwm-remote} .
           cp -r ${./tests} tests
           sh tests/smoke.sh
-          for test in runtime floating desktops mcp_stdio tv settings web remotes; do
+          for test in runtime floating desktops mcp_stdio tv settings web remotes games; do
             python3 tests/$test.py
           done
           touch "$out"

@@ -577,7 +577,8 @@ impl App {
     }
     fn pad_mode(&self) -> PadMode {
         let tv = &self.ui.tv;
-        if !tv.enabled || self.ui.help.is_some() || self.ui.overview.is_some() {
+        if !tv.enabled || self.ui.help.is_some() || self.ui.overview.is_some() || self.in_tv_game()
+        {
             return PadMode::Inactive;
         }
         if tv.open || tv.quick.is_some() {
@@ -592,6 +593,11 @@ impl App {
     // Resolve focus and dispatch in one compositor event. The web remote and
     // Bluetooth keyboards never take this path.
     pub unsafe fn tv_pad(&mut self, key: &str) -> Result<String, String> {
+        if self.in_tv_game() {
+            // SDL and Steam receive the shared device directly, including Guide.
+            // Only the separate long-press path may take the user home.
+            return Ok("native\n".into());
+        }
         let key = match key {
             "select" | "start" if self.ui.tv.dedicated => return Ok("inactive\n".into()),
             "select" => "exit",

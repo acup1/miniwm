@@ -307,11 +307,23 @@ unsafe fn new_view(app: &mut App, _: usize, p: *mut c_void) {
     let h = &mut app.host;
     h.watch(&mut (*surface).events.map, id, |app, id, _| {
         let slot = app.active();
+        let game = app.game_window(id);
         let v = app.view_mut(id).unwrap();
+        v.game = game;
         v.mapped = true;
         v.slot = slot;
         let full = (*v.top).requested.fullscreen;
         v.maximized = (*v.top).requested.maximized;
+        let pid = v.pid;
+        if app
+            .ui
+            .tv
+            .switching
+            .take()
+            .is_some_and(|(owner, start)| owner == pid && start.elapsed().as_secs() < 60)
+        {
+            app.ui.tv.open = false;
+        }
         if app
             .ui
             .tv
@@ -329,9 +341,7 @@ unsafe fn new_view(app: &mut App, _: usize, p: *mut c_void) {
         let v = app.view_mut(id).unwrap();
         v.mapped = false;
         v.tile.hide();
-        if app.focus == id {
-            app.select(0)
-        }
+        app.tv_unmap(id);
         app.arrange();
     });
     h.watch(&mut (*surface).events.commit, id, |app, id, _| {
@@ -343,7 +353,13 @@ unsafe fn new_view(app: &mut App, _: usize, p: *mut c_void) {
                 top,
                 WLR_EDGE_TOP | WLR_EDGE_RIGHT | WLR_EDGE_LEFT | WLR_EDGE_BOTTOM,
             );
-            wlr_xdg_toplevel_set_size(top, 0, 0);
+            let output = app.host.outputs.get(app.desks.output - 1);
+            if let Some(output) = output.filter(|_| app.game_window(id)) {
+                wlr_xdg_toplevel_set_fullscreen(top, true);
+                wlr_xdg_toplevel_set_size(top, output.rect.w, output.rect.h);
+            } else {
+                wlr_xdg_toplevel_set_size(top, 0, 0);
+            }
         } else {
             v.tile.clip()
         }

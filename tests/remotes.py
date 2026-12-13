@@ -1,7 +1,9 @@
 from session import Session
 import json
+import os
 import struct
 import subprocess as sp
+import time
 
 
 with Session() as wm:
@@ -30,7 +32,6 @@ DEBUG: [5] key pressed: down (2, 0)
     print("replayed gamepad and remote input_event records + libCEC debug messages: ok")
 
 # Use a real Wayland client and check the button press and release on its seat.
-import time
 with Session('tv-app Flower | WAYLAND_DEBUG=client weston-flower 2>"$HOME/wayland.log"\n', tv=True) as wm:
     def pointer():
         return tv()["pointer"]
@@ -78,18 +79,56 @@ with Session('tv-app Flower | WAYLAND_DEBUG=client weston-flower 2>"$HOME/waylan
     assert [l.rsplit(", ", 2)[-2:] for l in keyboard] == [
         ["106", "1)"], ["106", "0)"], ["1", "1)"], ["1", "0)"]
     ], keyboard
-    events((1,316,1), (3,0,32000))
+    events((1,316,1))  # Disconnect before release is not a tap.
+    assert not tv()["holding"] and not tv()["quick"] and not tv()["menu"]
+    events((1,316,1), (0,3,0), (1,316,0))  # SYN_DROPPED
+    assert not tv()["holding"] and not tv()["quick"]
+    events((1,316,1), (1,316,0), (3,0,32000))
     assert tv()["quick"] and pointer() is None
     events((1,305,1))
     assert not tv()["quick"] and not tv()["menu"]
-    events((1,316,1), *[(1,545,1)] * 4, (1,547,1), (1,304,1), (1,304,0))
+    fifo = wm.root / "guide"
+    os.mkfifo(fifo)
+    with sp.Popen(["./miniwm-remote", "input", fifo], env=wm.env) as pad:
+        with fifo.open("wb", buffering=0) as writer:
+            def guide(value):
+                writer.write(struct.pack("@llHHi", 0, 0, 1, 316, value))
+
+            def await_tv(predicate):
+                for _ in range(100):
+                    state = tv()
+                    if predicate(state):
+                        return state
+                    time.sleep(.02)
+                raise AssertionError(tv())
+
+            guide(1)
+            await_tv(lambda t: t["holding"])
+            time.sleep(.45)
+            assert not tv()["quick"] and not tv()["menu"]
+            guide(0)
+            await_tv(lambda t: t["quick"])
+            guide(1)
+            guide(0)
+            await_tv(lambda t: not t["quick"])
+            guide(1)
+            await_tv(lambda t: t["holding"])
+            started = time.monotonic()
+            time.sleep(.95)
+            guide(2)  # Autorepeat must neither restart the timer nor open Guide.
+            assert not tv()["quick"] and not tv()["menu"]
+            home = await_tv(lambda t: t["menu"])
+            duration = time.monotonic() - started
+            assert 1.3 < duration < 2.2, duration
+            assert not home["holding"] and not home["quick"] and home["tab"] == 0
+            guide(0)
+        assert pad.wait(timeout=3) == 0
     assert tv()["menu"] and not tv()["quick"]
     assert len(json.loads(wm.ctl("state"))["windows"]) == 1
-    print("Stick, click, D-pad, Select/Start, B/Escape and Guide > Home without closing: ok")
+    print(f"Stick, D-pad, B/Escape, Guide tap, disconnect and {duration:.2f} s Guide hold: ok")
 
 # Feed a live event stream to distinguish a tap, a sustained hold and a
 # controller unplug. A list reordering must never redirect a pending close.
-import os
 with Session("tv-app A | exec sleep 15\ntv-app B | exec sleep 15\n", tv=True) as wm:
     def keys(seq):
         for key in seq.split():
@@ -110,6 +149,19 @@ with Session("tv-app A | exec sleep 15\ntv-app B | exec sleep 15\n", tv=True) as
         wm.ctl("terminal")
     keys("home up right right ok")
     assert len(test_windows()) == 2 and tv()["tab"] == 2
+    # A pending close must never consume the Guide release or close a window.
+    events((1,304,1), (1,316,1), (1,304,0), (1,316,0))
+    assert tv()["quick"] and not tv()["holding"] and len(test_windows()) == 2
+    keys("down down down down down ok")
+    assert tv()["panel"]["page"] == "Windows"
+    wm.ctl("tv-hold pad guide")
+    for _ in range(4):
+        time.sleep(.41)
+        wm.ctl("tv-hold pad pulse")
+    wm.ctl("tv-hold pad up")
+    assert tv()["menu"] and not tv()["quick"] and tv()["tab"] == 0
+    assert len(test_windows()) == 2
+    keys("up right right ok")
     selected = test_windows()[-1]["id"]
     events((1,304,1),(1,304,0))
     assert not tv()["menu"] and next(w["id"] for w in test_windows() if w["focused"]) == selected

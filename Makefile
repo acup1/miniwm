@@ -20,6 +20,7 @@ smoke: check
 	python3 tests/settings.py
 	python3 tests/web.py
 	python3 tests/remotes.py
+	python3 tests/games.py
 
 install: miniwm
 	install -Dm755 miniwm "$(DESTDIR)$(PREFIX)/bin/miniwm"
