@@ -415,3 +415,35 @@ unsafe fn new_popup(app: &mut App, _: usize, p: *mut c_void) {
             wlr_xdg_surface_schedule_configure((*p).base);
         });
 }
+
+// Sample the scene underneath a modal once. Keep the readback in memory and
+// release the temporary frame without committing it to the physical output.
+impl Host {
+    pub unsafe fn backdrop(&self, index: usize) -> Option<(i32, i32, Vec<u32>)> {
+        let out = self.outputs.get(index)?;
+        let mut state = std::mem::zeroed();
+        wlr_output_state_init(&mut state);
+        let mut result = None;
+        if wlr_scene_output_build_state(out.scene_output, &mut state, null_mut())
+            && !state.buffer.is_null()
+        {
+            let texture = wlr_texture_from_buffer(self.renderer, state.buffer);
+            if !texture.is_null() {
+                let (w, h) = ((*texture).width, (*texture).height);
+                if w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 4096 * 2304 {
+                    let mut pixels = vec![0u32; (w * h) as usize];
+                    let mut opts: wlr_texture_read_pixels_options = std::mem::zeroed();
+                    opts.format = PIXEL_FORMAT;
+                    opts.stride = w * 4;
+                    opts.data = pixels.as_mut_ptr().cast();
+                    if wlr_texture_read_pixels(texture, &opts) {
+                        result = Some((w as i32, h as i32, pixels));
+                    }
+                }
+                wlr_texture_destroy(texture);
+            }
+        }
+        wlr_output_state_finish(&mut state);
+        result
+    }
+}

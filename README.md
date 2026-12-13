@@ -52,7 +52,7 @@ nix flake check path:.
 Чтобы подключить телефон, задайте `components.TV.miniwm.remoteInterface`
 и `components.TV.miniwm.remoteSubnet` для своей доверенной сети Wi-Fi.
 Нажмите центральную кнопку геймпада или `Super + Space` и выберите
-«QR-код пульта». Можно сразу нажать `Super + P`. Код виден одну минуту.
+«QR пульта». Можно сразу нажать `Super + P`. Код виден одну минуту.
 Команда `miniwm-pair` по SSH от имени пользователя сеанса показывает код и ссылку.
 Сервер использует HTTP на порту 8791. Выход из сеанса отзывает ссылку.
 Для досрочного отключения выполните `systemctl --user stop miniwm-remote`.
@@ -68,7 +68,7 @@ sudo apt install build-essential pkg-config rustc cargo bindgen ca-certificates 
   libwlroots-0.18-dev libdrm-dev libpixman-1-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
   libvterm-dev libpango1.0-dev libgdk-pixbuf-2.0-dev fonts-dejavu-mono procps \
   libgstreamer-plugins-base1.0-dev librsvg2-common gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-  gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-alsa
+  gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-alsa python3
 make
 make check
 WLR_BACKENDS=wayland ./miniwm -c miniwm.conf
@@ -305,12 +305,53 @@ env = { XDG_RUNTIME_DIR = "/run/user/1000" }
 Перечитать список можно через `miniwm ctl reload`. В этом режиме «Назад»
 возвращает к приложениям, повторное нажатие оставляет главный экран открытым.
 
-Кнопка Guide в центре геймпада, клавиша Menu и `miniwm ctl tv-key menu`
-открывают быстрое меню. В строке громкости влево и вправо регулируют уровень,
-OK переключает звук. На строке окна OK открывает его, вправо выбирает закрытие,
-а два нажатия OK подтверждают действие. Кнопка «Назад» закрывает меню.
-Строка `tv-pair exec miniwm-pair --screen` добавляет пункт «QR-код пульта»
-при наличии помощника из модуля TV. Для звука нужен `wpctl`.
+На главном экране переключайтесь между приложениями кнопками ← и →.
+OK запускает выбранное приложение или возвращает к его открытому окну.
+Вниз открывает сетку всех приложений. Вверх переводит фокус на вкладки
+«Главная», «Приложения», «Открытые» и шестерёнку. На домашнем экране и в
+панели Guide курсор скрыт. В приложении снова доступны мышь и левый стик.
+
+### Быстрые настройки и оформление
+
+Центральная кнопка **Guide**, клавиша Menu или `miniwm ctl tv-key menu`
+открывает панель поверх текущего приложения. На полосах громкости и яркости
+работают ← и →. OK на громкости переключает звук. Здесь можно переключить
+окно, открыть управление медиаплеером, включить ночной свет и микрофон.
+Закрытие окон с подтверждением доступно на телефоне во вкладке «Окна».
+В меню питания каждое действие требует подтверждения, по умолчанию выбрана
+отмена. Назад возвращает на уровень выше, повторный Guide убирает панель.
+
+Откройте **Guide → Настройки**, нажмите **Super + S** в модуле TV
+или выполните `miniwm ctl tv-key settings`. На веб-пульте есть кнопка
+«Настройки». Тот же ключ `settings` принимает инструмент MCP для `tv-key`.
+
+| Раздел | Управление |
+| --- | --- |
+| Сеть | Wi-Fi, поиск и подключение к точке доступа. Пароль можно вводить клавиатурой или крестовиной, затем выбрать OK. |
+| Bluetooth | Включение, поиск, сопряжение и подключение пультов и других устройств. Для устройств с ручным подтверждением PIN может понадобиться отдельный агент BlueZ. |
+| Звук | Громкость, микрофон и выход PipeWire. |
+| Экран | Программное затемнение, ночной свет и часы в формате 12 или 24 часа. |
+| Оформление | Обои, светлые или тёмные панели, акцентный цвет, обычное размытие или Liquid Glass и интенсивность размытия. |
+| Язык | Русский или английский для ТВ-интерфейса. Названия закреплённых приложений задаются в конфиге. |
+
+В **Оформление → Обои** выберите файл стрелками ↑ и ↓. Обои сразу видны
+на фоне. OK сохраняет выбор, Назад отменяет предпросмотр. Список обновляется
+при открытии. В него входят две встроенные панорамы и изображения из
+`$XDG_PICTURES_DIR/Wallpapers` с подкаталогами, обычно `~/Pictures/Wallpapers`.
+Поддерживаются PNG, JPEG, BMP и WebP при наличии загрузчика GdkPixbuf.
+Выбор сохраняется в `$XDG_CONFIG_HOME/miniwm/tv.json`, по умолчанию
+`~/.config/miniwm/tv.json`. Пароли Wi-Fi передаются NetworkManager через
+стандартный ввод и в этот файл не попадают.
+
+Для системных действий используются Python 3, `nmcli`, `bluetoothctl`,
+`wpctl`, `gdbus` (MPRIS) и `systemctl` с правами пользователя сеанса.
+Нужны соответствующие службы и разрешения. Подключение Wi-Fi может прервать
+доступ с телефона. Отображение QR-кода включается строкой
+`tv-pair exec miniwm-pair --png` в модуле TV. Команда должна вернуть квадратный
+PNG через stdout. Композитор показывает его по центру размытого экрана
+до нажатия Назад, OK или истечения 60 секунд.
+
+### ТВ-режим в обычном сеансе
 
 В обычном сеансе `Super + B` открывает ТВ-меню. Строка `startup tv` в конфиге открывает его
 сразу после входа. Стрелки выбирают плитку, Enter запускает её.
@@ -333,7 +374,7 @@ tv-command Громче | wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+
 
 Установите нужные приложения отдельно. Для проверки без пульта используйте
 `miniwm ctl tv-key home`, затем `right`, `ok` и `back` в качестве аргумента
-`tv-key`. Доступны также `menu`, `pair`, `left`, `up`, `down`, `play`, `stop`, `exit`.
+`tv-key`. Доступны также `menu`, `settings`, `pair`, `left`, `up`, `down`, `play`, `stop`, `exit`.
 В открытом приложении команды воспроизведения и остановки передают Space и Esc.
 Реакция зависит от приложения.
 
@@ -463,7 +504,7 @@ printf '\033]777;3;stop\007'
 ## Проверки и границы
 
 ```sh
-sudo apt install weston grim gstreamer1.0-tools python3-pil xcursor-themes
+sudo apt install weston grim gstreamer1.0-tools python3-pil qrencode zbar-tools xcursor-themes
 make smoke
 ```
 
@@ -487,7 +528,7 @@ docker run --rm --init -v "$PWD:/src:ro" debian:trixie-slim sh -ec '
     libdrm-dev libpixman-1-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvterm-dev \
     libpango1.0-dev libgdk-pixbuf-2.0-dev fonts-dejavu-mono procps \
     libgstreamer-plugins-base1.0-dev librsvg2-common gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-    gstreamer1.0-tools weston grim python3-pil xcursor-themes
+    gstreamer1.0-tools weston grim python3-pil qrencode zbar-tools xcursor-themes
   cp -R /src /tmp/build
   cd /tmp/build
   make clean

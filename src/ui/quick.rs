@@ -1,285 +1,1080 @@
-//! Keyboard, gamepad and pointer share one selection for the TV popover.
-use super::*;
-use std::process::Command;
+//! Guide and Settings are native overlays. They never own or close a client.
+use super::{preferences::*, *};
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    sync::mpsc::{self, Receiver},
+};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Item {
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Guide,
+    Settings,
+    Appearance,
+    Language,
+    Wallpapers,
+    Display,
+    Network,
+    Bluetooth,
     Sound,
-    Home,
-    Pair,
-    Window(usize),
+    Media,
+    Windows,
+    Power,
+    Confirm,
+    Password,
+    Qr,
 }
+use Page::*;
 
+#[derive(Clone, PartialEq)]
+enum Item {
+    Go(Page),
+    Volume,
+    Brightness,
+    Night,
+    Light,
+    Accent,
+    Glass,
+    Blur,
+    Clock,
+    English(bool),
+    Wall(String),
+    Home,
+    Window(usize),
+    Device(&'static str, String),
+    Join(String, bool),
+    PowerAction(&'static str),
+    Cancel,
+    ConfirmPower,
+    Empty,
+}
+use Item::*;
+struct Row {
+    item: Item,
+    name: String,
+    value: String,
+}
+impl Row {
+    fn new(item: Item, name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            item,
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+}
+struct Work {
+    rx: Receiver<Value>,
+    page: Page,
+    action: bool,
+}
 #[derive(Default)]
 pub struct Menu {
+    page: Page,
     row: usize,
-    close: bool,
-    confirm: Option<usize>,
-    hits: Vec<(Rect, usize, bool)>,
-    volume: Option<(u32, bool)>,
-}
-impl Menu {
-    fn volume(&mut self, command: &[&str]) {
-        // Do not block the Wayland event loop if the audio server is down.
-        let mut child = Command::new("wpctl");
-        if !command.is_empty() {
-            if let Ok(mut process) = child.args(command).spawn() {
-                std::thread::spawn(move || {
-                    let _ = process.wait();
-                });
-            }
-        }
-        self.volume = match (self.volume, command.last().copied()) {
-            (Some((v, m)), Some("toggle")) => Some((v, !m)),
-            (Some((v, m)), Some("5%+")) => Some(((v + 5).min(100), m)),
-            (Some((v, m)), Some("5%-")) => Some((v.saturating_sub(5), m)),
-            (old, _) => old,
-        };
-    }
+    history: Vec<(Page, usize)>,
+    hits: Vec<(Rect, usize)>,
+    status: Value,
+    work: Option<Work>,
+    last: Option<Instant>,
+    pending: std::collections::VecDeque<Value>,
+    error: bool,
+    walls: Vec<String>,
+    apply_when_ready: bool,
+    power: &'static str,
+    password: String,
+    bssid: String,
+    upper: bool,
+    qr: Option<Picture>,
+    qr_rx: Option<Receiver<Option<Picture>>>,
+    expiry: Option<Instant>,
+    capture: Option<Picture>,
+    blurred: Option<Picture>,
+    size: (i32, i32),
 }
 
-impl App {
-    fn quick_items(&self) -> Vec<(Item, String)> {
-        let mut items = vec![
-            (Item::Sound, "Звук".into()),
-            (Item::Home, "Приложения".into()),
-        ];
-        if self.cfg.tv_pair.is_some() {
-            items.push((Item::Pair, "QR-код пульта".into()));
-        }
-        items.extend(
-            self.views
-                .iter()
-                .filter(|v| v.window())
-                .map(|v| (Item::Window(v.id), v.title())),
-        );
-        items
+impl tv::Tv {
+    pub fn wallpaper_ready(&self) -> bool {
+        self.gallery.ready()
     }
-    pub(super) fn toggle_quick(&mut self) {
-        if self.ui.tv.quick.take().is_none() {
-            self.ui.tv.quick = Some(Menu::default());
-            self.refresh_volume();
-        }
+    pub fn cursor_hidden(&self) -> bool {
+        self.dedicated && (self.open || self.quick.is_some())
     }
-    pub fn refresh_volume(&mut self) {
-        if self.ui.tv.quick.is_none() || self.ui.tv.audio.is_some() {
+    pub fn panel_state(&self) -> Value {
+        self.quick
+            .as_ref()
+            .map(|m| {
+                json!({"page":format!("{:?}",m.page),"row":m.row,
+            "busy":m.work.is_some()||m.qr_rx.is_some(),"qrReady":m.qr.is_some(),"error":m.error,
+            "wallpapers":m.walls.len(),"preview":self.gallery.name})
+            })
+            .unwrap_or(Value::Null)
+    }
+}
+impl Menu {
+    fn send(&mut self, op: &str, value: &str, secret: String) {
+        if self.pending.len() >= 12 {
             return;
         }
-        self.ui.tv.audio = Command::new("wpctl")
-            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok();
-    }
-    pub fn read_volume(&mut self) -> bool {
-        if !self
-            .ui
-            .tv
-            .audio
-            .as_mut()
-            .is_some_and(|p| p.try_wait().ok().flatten().is_some())
-        {
-            return false;
+        // A slow status refresh must not delay an explicit action.
+        if self.work.as_ref().is_some_and(|job| !job.action) {
+            self.work = None;
         }
-        let Some(child) = self.ui.tv.audio.take() else {
-            return false;
+        self.pending.push_back(
+            json!({"page":format!("{:?}",self.page),"op":op,"value":value,"secret":secret}),
+        );
+        self.start();
+    }
+    fn start(&mut self) {
+        if self.work.is_some() {
+            return;
+        }
+        let page = self.page;
+        let msg = if let Some(action) = self.pending.pop_front() {
+            action
+        } else {
+            if !matches!(page, Guide | Settings | Network | Bluetooth | Sound)
+                || self
+                    .last
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+            {
+                return;
+            }
+            json!({"page":format!("{page:?}")})
         };
-        let Ok(out) = child.wait_with_output() else {
-            return false;
-        };
-        let Some(menu) = &mut self.ui.tv.quick else {
-            return false;
-        };
-        let line = String::from_utf8_lossy(&out.stdout);
-        let Some(v) = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|n| n.parse::<f32>().ok())
-        else {
-            return false;
-        };
-        let volume = Some(((v * 100.).round() as u32, line.contains("MUTED")));
-        let changed = menu.volume != volume;
-        menu.volume = volume;
+        let action = msg.get("op").is_some();
+        let (tx, rx) = mpsc::channel();
+        self.work = Some(Work { rx, page, action });
+        self.last = Some(Instant::now());
+        std::thread::spawn(move || {
+            let run = || -> Option<Value> {
+                let mut child = Command::new("python3")
+                    .args(["-I", "-c", include_str!("devices.py")])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?;
+                if let Some(mut input) = child.stdin.take() {
+                    let _ = input.write_all(msg.to_string().as_bytes());
+                }
+                let out = child.wait_with_output().ok()?;
+                serde_json::from_slice(&out.stdout).ok()
+            };
+            let _ = tx.send(run().unwrap_or_else(|| json!({"ok":false})));
+        });
+    }
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(image) = self.qr_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.qr_rx = None;
+            self.error = image.is_none();
+            self.qr = image;
+            changed = true;
+        }
+        if let Some(v) = self.work.as_ref().and_then(|w| w.rx.try_recv().ok()) {
+            let w = self.work.take().unwrap();
+            if w.page != self.page {
+                self.last = None
+            }
+            if w.page == self.page && (w.action || v["ok"] == false) {
+                self.error = v["ok"] != true
+            }
+            if let Some(data) = v.as_object() {
+                if !self.status.is_object() {
+                    self.status = json!({})
+                }
+                self.status.as_object_mut().unwrap().extend(data.clone());
+            }
+            changed = true
+        }
+        self.start();
         changed
     }
-    pub(super) unsafe fn quick_click(&mut self, x: i32, y: i32) {
-        let q = self.ui.tv.quick.as_mut().unwrap();
-        if let Some(&(_, row, close)) = q.hits.iter().find(|(r, ..)| r.contains(x, y)) {
-            if q.row != row || !close {
-                q.confirm = None;
-            }
-            q.row = row;
-            q.close = close;
-            self.remote("ok");
+    fn go(&mut self, page: Page, p: &Prefs) {
+        self.history.push((self.page, self.row));
+        self.reset(page, 0);
+        if page == Language {
+            self.row = p.english as usize
+        }
+        if page == Wallpapers {
+            self.walls = choices();
+            self.row = self
+                .walls
+                .iter()
+                .position(|v| *v == p.wallpaper)
+                .unwrap_or(0);
+        }
+    }
+    fn reset(&mut self, page: Page, row: usize) {
+        self.apply_when_ready = false;
+        self.password.clear();
+        self.upper = false;
+        self.qr = None;
+        self.qr_rx = None;
+        self.expiry = None;
+        self.page = page;
+        self.row = row;
+        self.error = false;
+        self.last = None;
+        self.hits.clear();
+        self.start();
+    }
+    fn back(&mut self) -> bool {
+        if let Some((page, row)) = self.history.pop() {
+            self.reset(page, row);
+            true
         } else {
-            self.remote("back");
+            false
+        }
+    }
+    fn title<'a>(&'a self, p: &'a Prefs) -> &'a str {
+        match self.page {
+            Guide => p.tr("Быстрые настройки", "Quick settings"),
+            Settings => p.tr("Настройки", "Settings"),
+            Network => p.tr("Сеть и Wi-Fi", "Network & Wi-Fi"),
+            Bluetooth => "Bluetooth",
+            Display => p.tr("Экран", "Display"),
+            Appearance => p.tr("Оформление", "Appearance"),
+            Language => p.tr("Язык интерфейса", "Interface language"),
+            Wallpapers => p.tr("Обои", "Wallpaper"),
+            Sound => p.tr("Звук", "Sound"),
+            Windows => p.tr("Открытые", "Running apps"),
+            Media => p.tr("Воспроизведение", "Playback"),
+            Power => p.tr("Питание", "Power"),
+            Password => p.tr("Пароль Wi-Fi", "Wi-Fi password"),
+            Confirm => match self.power {
+                "suspend" => p.tr("Перейти в сон?", "Suspend?"),
+                "reboot" => p.tr("Перезагрузить?", "Restart?"),
+                _ => p.tr("Выключить?", "Power off?"),
+            },
+            Qr => p.tr("Пульт недоступен", "Remote unavailable"),
+        }
+    }
+    fn keyboard(&self) -> Vec<String> {
+        let chars = if self.upper {
+            "1234567890QWERTYUIOPASDFGHJKL:ZXCVBNM_+?~!@#$%^&*(){}|<>\"\x60;\\"
+        } else {
+            "1234567890qwertyuiopasdfghjkl:zxcvbnm-.,~!@#$%^&*()[]/=?'\x60;\\"
+        };
+        chars
+            .chars()
+            .take(60)
+            .map(|c| c.to_string())
+            .chain(["⇧", "␣", "⌫", "OK"].map(String::from))
+            .collect()
+    }
+}
+impl App {
+    pub(super) fn toggle_quick(&mut self) {
+        if self.ui.tv.quick.take().is_none() {
+            let mut m = Menu::default();
+            m.start();
+            self.ui.tv.quick = Some(m)
+        }
+    }
+    pub(super) fn settings(&mut self) {
+        let mut m = Menu::default();
+        m.reset(Settings, 0);
+        self.ui.tv.quick = Some(m);
+    }
+    pub(super) fn pairing(&mut self) -> Result<(), String> {
+        let command = self.cfg.tv_pair.clone().ok_or("pairing unavailable")?;
+        let m = self.ui.tv.quick.get_or_insert_with(Default::default);
+        if m.page == Qr {
+            return Ok(());
+        }
+        if m.hits.is_empty() {
+            m.reset(Qr, 0)
+        } else {
+            m.go(Qr, &self.ui.tv.prefs)
+        }
+        m.blurred = None;
+        let (tx, rx) = mpsc::channel();
+        m.qr_rx = Some(rx);
+        m.expiry = Some(Instant::now() + Duration::from_secs(60));
+        std::thread::spawn(move || {
+            let code = Command::new("/bin/sh")
+                .args(["-c", &command])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success() && o.stdout.len() <= 1024 * 1024)
+                .and_then(|o| unsafe { crate::media::png(&o.stdout).ok() })
+                .filter(|(w, h, _)| w == h && *w <= 2048)
+                .map(Picture::frame);
+            let _ = tx.send(code);
+        });
+        Ok(())
+    }
+    pub unsafe fn tick_settings(&mut self) -> bool {
+        let tv = &mut self.ui.tv;
+        if tv.dedicated && !tv.quick.as_ref().is_some_and(|m| m.page == Wallpapers) {
+            tv.gallery.cancel_preview(&tv.prefs.wallpaper);
+        }
+        let changed = tv.gallery.poll(&mut tv.prefs);
+        if let Some(m) = tv.quick.as_mut() {
+            if changed {
+                m.blurred = None;
+                if m.page == Wallpapers && m.apply_when_ready {
+                    m.apply_when_ready = false;
+                    if tv.gallery.apply(&m.walls[m.row], &mut tv.prefs) {
+                        m.back();
+                        m.error = tv.prefs.save().is_err();
+                    }
+                }
+            }
+            if m.expiry.is_some_and(|end| Instant::now() >= end) {
+                tv.quick = None;
+                self.keyboard_enter();
+                self.pointer(0);
+                return true;
+            }
+            return m.poll() || changed;
+        }
+        changed
+    }
+
+    fn quick_items(&self) -> Vec<Row> {
+        let tv = &self.ui.tv;
+        let Some(m) = tv.quick.as_ref() else {
+            return vec![];
+        };
+        let p = &tv.prefs;
+        let s = &m.status;
+        let tr = |ru: &'static str, en: &'static str| p.tr(ru, en);
+        let yes = tr("Вкл", "On");
+        let no = tr("Выкл", "Off");
+        let flag = |b: bool| if b { yes } else { no };
+        let state = |key: &str| s[key].as_bool().map(flag).unwrap_or("—");
+        let flip = |key: &str| {
+            if s[key] == true {
+                "off".into()
+            } else {
+                "on".into()
+            }
+        };
+        let check = |b: bool| if b { "✓" } else { "" };
+        let row = |page, title: &str| Row::new(Go(page), title, "›");
+        let dev = |op, title: &str| Row::new(Device(op, String::new()), title, "");
+        let volume = || {
+            Row::new(
+                Volume,
+                if s["muted"] == true {
+                    tr("Без звука", "Muted")
+                } else {
+                    tr("Громкость", "Volume")
+                },
+                s["volume"]
+                    .as_u64()
+                    .map(|n| format!("{n}%"))
+                    .unwrap_or("—".into()),
+            )
+        };
+        let brightness = || {
+            Row::new(
+                Brightness,
+                tr("Яркость", "Brightness"),
+                format!("{}%", p.brightness),
+            )
+        };
+        let night = || Row::new(Night, tr("Ночной свет", "Night light"), flag(p.night));
+        let mic = || {
+            Row::new(
+                Device("mic", String::new()),
+                tr("Микрофон", "Microphone"),
+                state("mic"),
+            )
+        };
+        let network = || {
+            Row::new(
+                Go(Network),
+                tr("Сеть", "Network"),
+                s["network"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(state("wifi")),
+            )
+        };
+        let bt = || Row::new(Go(Bluetooth), "Bluetooth", state("bluetooth"));
+        let sound = tr("Звук", "Sound");
+        let settings = tr("Настройки", "Settings");
+        let power = tr("Питание", "Power");
+        let language = tr("Язык", "Language");
+        let mut rows = match m.page {
+            Guide => vec![
+                volume(),
+                brightness(),
+                network(),
+                bt(),
+                mic(),
+                night(),
+                row(Media, tr("Медиа", "Media")),
+                Row::new(Home, tr("Главная", "Home"), ""),
+                row(Windows, tr("Открытые", "Running")),
+                row(Settings, settings),
+                if self.cfg.tv_pair.is_some() {
+                    row(Qr, tr("QR пульта", "Remote QR"))
+                } else {
+                    row(Sound, sound)
+                },
+                row(Power, power),
+            ],
+            Settings => vec![
+                network(),
+                bt(),
+                row(Sound, sound),
+                row(Display, tr("Экран", "Display")),
+                row(Appearance, tr("Оформление", "Appearance")),
+                Row::new(Go(Language), language, tr("Русский", "English")),
+                row(Power, power),
+            ],
+            Appearance => vec![
+                row(Wallpapers, tr("Обои", "Wallpaper")),
+                Row::new(
+                    Light,
+                    tr("Тема", "Theme"),
+                    if p.light {
+                        tr("Светлая", "Light")
+                    } else {
+                        tr("Тёмная", "Dark")
+                    },
+                ),
+                Row::new(Accent, tr("Акцент", "Accent"), ""),
+                Row::new(
+                    Glass,
+                    tr("Эффект", "Effect"),
+                    if p.glass {
+                        "Liquid Glass"
+                    } else {
+                        tr("Размытие", "Blur")
+                    },
+                ),
+                Row::new(
+                    Blur,
+                    tr("Размытие", "Blur strength"),
+                    format!("{}%", p.blur),
+                ),
+            ],
+            Language => vec![
+                Row::new(English(false), "Русский", check(!p.english)),
+                Row::new(English(true), "English", check(p.english)),
+            ],
+            Display => vec![
+                brightness(),
+                night(),
+                Row::new(
+                    Clock,
+                    tr("Формат часов", "Time format"),
+                    if p.twelve { "12 h" } else { "24 h" },
+                ),
+            ],
+            Wallpapers => m
+                .walls
+                .iter()
+                .map(|name| {
+                    Row::new(
+                        Wall(name.clone()),
+                        match name.as_str() {
+                            HORIZON => tr("Горизонт", "Horizon"),
+                            AURORA => tr("Северное сияние", "Aurora"),
+                            _ => name.rsplit('/').next().unwrap_or(name),
+                        },
+                        check(p.wallpaper == *name),
+                    )
+                })
+                .collect(),
+            Network => vec![
+                Row::new(Device("wifi", flip("wifi")), "Wi-Fi", state("wifi")),
+                dev("scan", tr("Обновить сети", "Scan networks")),
+            ],
+            Bluetooth => vec![
+                Row::new(
+                    Device("bluetooth", flip("bluetooth")),
+                    "Bluetooth",
+                    state("bluetooth"),
+                ),
+                dev("discover", tr("Найти устройства", "Find devices")),
+            ],
+            Sound => vec![volume(), mic()],
+            Media => vec![
+                dev("PlayPause", tr("Воспроизведение / пауза", "Play / pause")),
+                dev("Previous", tr("Предыдущий", "Previous")),
+                dev("Next", tr("Следующий", "Next")),
+            ],
+            Windows => self
+                .views
+                .iter()
+                .filter(|v| v.window())
+                .map(|v| Row::new(Window(v.id), v.title(), check(v.id == self.focus)))
+                .collect(),
+            Power => vec![
+                Row::new(PowerAction("suspend"), tr("Сон", "Suspend"), "›"),
+                Row::new(PowerAction("reboot"), tr("Перезагрузка", "Restart"), "›"),
+                Row::new(PowerAction("poweroff"), tr("Выключение", "Power off"), "›"),
+            ],
+            Confirm => vec![
+                Row::new(Cancel, tr("Отмена", "Cancel"), ""),
+                Row::new(ConfirmPower, tr("Подтвердить", "Confirm"), ""),
+            ],
+            Qr | Password => vec![],
+        };
+        let list = match m.page {
+            Network => "networks",
+            Bluetooth => "devices",
+            Sound => "outputs",
+            _ => "",
+        };
+        if let Some(entries) = s[list].as_array() {
+            for e in entries {
+                let id = e["id"].as_str().unwrap_or("").to_owned();
+                let active = e["active"] == true;
+                let (item, label) = match m.page {
+                    Network if !active => (
+                        Join(id, e["secure"] == true),
+                        format!("{}%", e["signal"].as_str().unwrap_or("")),
+                    ),
+                    Bluetooth => {
+                        let (op, text) = if active {
+                            ("disconnect", tr("Отключить", "Disconnect"))
+                        } else if e["paired"] == true {
+                            ("connect", tr("Подключить", "Connect"))
+                        } else {
+                            ("pair", tr("Связать", "Pair"))
+                        };
+                        (Device(op, id), text.to_string())
+                    }
+                    Sound => (Device("output", id), check(active).into()),
+                    _ => (Empty, "✓".into()),
+                };
+                rows.push(Row::new(item, e["name"].as_str().unwrap_or(""), label));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(Row::new(
+                Empty,
+                tr("Нет открытых приложений", "No running apps"),
+                "",
+            ))
+        }
+        rows
+    }
+    #[allow(non_upper_case_globals)]
+    pub unsafe fn password_key(&mut self, sym: u32) -> bool {
+        let Some(m) = self.ui.tv.quick.as_mut().filter(|m| m.page == Password) else {
+            return false;
+        };
+        match sym {
+            XKB_KEY_BackSpace => {
+                m.password.pop();
+            }
+            XKB_KEY_Return | XKB_KEY_KP_Enter => {
+                m.row = 63;
+                self.remote("ok");
+                return true;
+            }
+            _ => {
+                if let Some(ch) =
+                    char::from_u32(xkb_keysym_to_utf32(sym)).filter(|c| !c.is_control())
+                {
+                    if m.password.len() + ch.len_utf8() <= 64 {
+                        m.password.push(ch)
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        self.redraw_ui();
+        true
+    }
+    pub(super) unsafe fn quick_click(&mut self, x: i32, y: i32) {
+        let m = self.ui.tv.quick.as_mut().unwrap();
+        if let Some(&(_, row)) = m.hits.iter().find(|(r, _)| r.contains(x, y)) {
+            m.row = row;
+            self.remote("ok")
+        } else {
+            self.remote("back")
         }
     }
     pub(super) unsafe fn quick_key(&mut self, key: &str) -> Result<(), String> {
-        let items = self.quick_items();
-        let q = self.ui.tv.quick.as_mut().unwrap();
-        q.row = q.row.min(items.len() - 1);
-        let item = items[q.row].0;
-        if key != "ok" {
-            q.confirm = None;
+        let rows = self.quick_items();
+        let tv = &mut self.ui.tv;
+        let m = tv.quick.as_mut().unwrap();
+        if key == "back" || key == "exit" || (m.page == Qr && key == "ok") {
+            if !m.back() {
+                tv.quick = None
+            }
+            return Ok(());
         }
-        match key {
-            "back" | "exit" => self.ui.tv.quick = None,
-            "up" | "down" => {
-                q.row = if key == "up" {
-                    (q.row + items.len() - 1) % items.len()
-                } else {
-                    (q.row + 1) % items.len()
-                };
-                q.close = false;
-            }
-            "left" | "right" if item == Item::Sound => {
-                let sink = "@DEFAULT_AUDIO_SINK@";
-                if key == "left" {
-                    q.volume(&["set-volume", sink, "5%-"])
-                } else {
-                    q.volume(&["set-volume", "-l", "1", sink, "5%+"])
-                }
-            }
-            "left" | "right" if matches!(item, Item::Window(_)) => q.close = key == "right",
-            "ok" => match item {
-                Item::Sound => q.volume(&["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
-                Item::Home => self.tv_key("home")?,
-                Item::Pair => self.tv_key("pair")?,
-                Item::Window(id) if q.close => {
-                    if q.confirm != Some(id) {
-                        q.confirm = Some(id);
-                    } else {
-                        q.confirm = None;
-                        q.close = false;
-                        self.close_view(id);
+        if m.page == Qr {
+            return Ok(());
+        }
+        if m.page == Password {
+            let k = m.keyboard();
+            match key {
+                "up" => m.row = (m.row + 56) % 64,
+                "down" => m.row = (m.row + 8) % 64,
+                "left" => m.row = (m.row + 63) % 64,
+                "right" => m.row = (m.row + 1) % 64,
+                "ok" => match m.row {
+                    60 => m.upper = !m.upper,
+                    62 => {
+                        m.password.pop();
                     }
+                    63 => {
+                        let secret = std::mem::take(&mut m.password);
+                        m.back();
+                        m.send("join", &m.bssid.clone(), secret)
+                    }
+                    i if m.password.len() < 64 => {
+                        m.password.push_str(if i == 61 { " " } else { &k[i] })
+                    }
+                    _ => (),
+                },
+                _ => (),
+            }
+            return Ok(());
+        }
+        let n = rows.len();
+        m.row = m.row.min(n - 1);
+        let item = rows[m.row].item.clone();
+        let delta = if key == "left" { -1 } else { 1 };
+        if matches!(key, "up" | "down")
+            || (m.page == Guide && m.row >= 2 && matches!(key, "left" | "right"))
+        {
+            let i = m.row;
+            m.row = match (key, m.page) {
+                ("up", Guide) => match i {
+                    0 => 10,
+                    1 => 0,
+                    2 | 3 => 1,
+                    _ => i - 2,
+                },
+                ("down", Guide) => match i {
+                    0 => 1,
+                    1 => 2,
+                    10 | 11 => 0,
+                    _ => i + 2,
+                },
+                ("up", _) => (i + n - 1) % n,
+                ("down", _) => (i + 1) % n,
+                _ => i ^ 1,
+            };
+            m.error = false;
+            if m.page == Wallpapers {
+                m.apply_when_ready = false;
+                tv.gallery.request(&m.walls[m.row])
+            }
+            return Ok(());
+        }
+        if !matches!(key, "ok" | "left" | "right") {
+            return Ok(());
+        }
+        let p = &mut tv.prefs;
+        let mut changed = false;
+        match item {
+            Volume => {
+                if key == "ok" {
+                    m.send("mute", "", String::new())
+                } else {
+                    m.send(
+                        "volume",
+                        if delta > 0 { "5%+" } else { "5%-" },
+                        String::new(),
+                    )
                 }
-                Item::Window(id) => {
-                    self.ui.tv.quick = None;
-                    self.ui.tv.open = false;
-                    self.execute(Action::FocusView(id))?;
+            }
+            Brightness => {
+                p.brightness = if key == "ok" && p.brightness == 100 {
+                    50
+                } else {
+                    (p.brightness + delta * 5).clamp(25, 100)
+                };
+                changed = true
+            }
+            Blur => {
+                p.blur = if key == "ok" && p.blur == 100 {
+                    10
+                } else {
+                    (p.blur + delta * 10).clamp(10, 100)
+                };
+                m.blurred = None;
+                changed = true
+            }
+            Night => {
+                p.night = !p.night;
+                changed = true
+            }
+            Light => {
+                p.light = !p.light;
+                changed = true
+            }
+            Clock => {
+                p.twelve = !p.twelve;
+                changed = true
+            }
+            Accent => {
+                p.accent = (p.accent as i32 + delta).rem_euclid(5) as usize;
+                changed = true
+            }
+            Glass => {
+                p.glass = !p.glass;
+                changed = true
+            }
+            _ if key == "left" => return self.quick_key("back"),
+            Go(Qr) => return self.pairing(),
+            Go(page) => {
+                m.go(page, p);
+                if page == Wallpapers {
+                    tv.gallery.request(&m.walls[m.row])
                 }
-            },
-            _ => (),
+            }
+            _ if key != "ok" => (),
+            English(en) => {
+                p.english = en;
+                changed = true
+            }
+            Wall(name) => {
+                if tv.gallery.apply(&name, p) {
+                    changed = true;
+                    m.blurred = None;
+                    m.back();
+                } else {
+                    m.apply_when_ready = true;
+                    tv.gallery.request(&name)
+                }
+            }
+            Home => return self.tv_key("home"),
+            Window(id) => {
+                tv.quick = None;
+                tv.open = false;
+                self.execute(Action::FocusView(id))?;
+                return Ok(());
+            }
+            Device(op, id) => m.send(op, &id, String::new()),
+            Join(id, true) => {
+                m.bssid = id;
+                m.go(Password, p)
+            }
+            Join(id, false) => m.send("join", &id, String::new()),
+            PowerAction(op) => {
+                m.power = op;
+                m.go(Confirm, p)
+            }
+            Cancel => {
+                m.back();
+            }
+            ConfirmPower => {
+                m.back();
+                m.send(m.power, "", String::new())
+            }
+            Empty => (),
+        }
+        if changed {
+            m.error = p.save().is_err();
+            if m.page == Language {
+                self.refresh_tv_apps()
+            }
         }
         Ok(())
     }
+
     pub(super) unsafe fn paint_quick(&mut self, c: &Canvas) {
-        if self.ui.tv.quick.is_none() {
+        let rows = self.quick_items();
+        let tv = &mut self.ui.tv;
+        let p = &tv.prefs;
+        let Some(m) = tv.quick.as_mut() else {
+            p.tint(c);
+            return;
+        };
+        m.hits.clear();
+        let (w, h) = (c.r.w, c.r.h);
+        let full = Rect::new(0, 0, w, h);
+        let s = (w as f64 / 1040.).min(h as f64 / 720.);
+        let px = |n: i32| (n as f64 * s).round() as i32;
+        if m.size != (w, h) {
+            m.capture = None;
+            m.blurred = None;
+            m.size = (w, h)
+        }
+        if !tv.open && m.capture.is_none() {
+            m.capture = self
+                .host
+                .backdrop(self.desks.output - 1)
+                .map(Picture::frame);
+        }
+        if m.page == Wallpapers {
+            tv.gallery.paint(c, true)
+        } else if !tv.open {
+            if let Some(pic) = m.capture.as_mut() {
+                pic.paint(c, full, false)
+            } else {
+                tv.gallery.paint(c, false)
+            }
+        }
+        let qr = m.page == Qr;
+        if qr {
+            let blur = m
+                .blurred
+                .get_or_insert_with(|| Picture::blur(c, p.blur.max(70)));
+            blur.paint(c, full, false);
+            c.color(0x040917, 0.42);
+            cairo_paint(c.cr);
+            if let Some(code) = m.qr.as_mut() {
+                let size = px(432).min(w.min(h) * 3 / 4);
+                code.paint(
+                    c,
+                    Rect::new((w - size) / 2, (h - size) / 2, size, size),
+                    true,
+                );
+            } else if m.error {
+                c.label(m.title(p), 0, h / 2, w, px(23), TEXT, true);
+            }
             return;
         }
-        let items = self.quick_items();
-        let q = self.ui.tv.quick.as_mut().unwrap();
-        q.hits.clear();
-        q.row = q.row.min(items.len() - 1);
-        let s = (c.r.w as f64 / 1040.).min(c.r.h as f64 / 720.);
-        let px = |n: i32| ((n as f64 * s).round() as i32).max(1);
-        let w = px(402);
-        let x = c.r.w - w - px(32);
-        let y = px(36);
-        let count = items.len().min(7);
-        let offset = q.row.saturating_sub(count - 1);
-        c.color(0x040810, 0.52);
+        let keyboard = m.page == Password;
+        let guide = m.page == Guide;
+        let count = rows.len().min(8);
+        if !keyboard {
+            m.row = m.row.min(rows.len() - 1)
+        }
+        let pw = px(if keyboard { 618 } else { 500 });
+        let ph = px(if keyboard {
+            624
+        } else if guide {
+            614
+        } else {
+            108 + count as i32 * 68
+        });
+        let x = if keyboard {
+            (w - pw) / 2
+        } else {
+            w - pw - px(44)
+        };
+        let y = (h - ph) / 2;
+        let radius = px(34);
+        let accent = ACCENTS[p.accent];
+        let fg = if p.light { 0x151f31 } else { 0xf6f8ff };
+        let bg = if p.light { 0xf3f6ff } else { 0x111726 };
+        let secondary = if p.light { 0x384459 } else { 0xcad3e6 };
+        // Clip the frosted sample to the panel. Glass refracts a magnified
+        // area about the panel centre and adds a specular gradient and rim.
+        let preview = m.page == Wallpapers;
+        if !preview && m.blurred.is_none() {
+            m.blurred = Some(Picture::blur(c, p.blur))
+        }
+        c.color(0x030713, if preview { 0.12 } else { 0.38 });
         cairo_paint(c.cr);
-        c.pill(x, y, w, px(102 + count as i32 * 76), px(30), 0x172232);
+        c.rounded(x, y, pw, ph, radius);
+        cairo_save(c.cr);
+        cairo_clip(c.cr);
+        if !preview {
+            if let Some(sample) = m.blurred.as_mut() {
+                let lens = if p.glass {
+                    Rect::new(-(x + pw / 2) / 6, -(y + ph / 2) / 6, w + w / 6, h + h / 6)
+                } else {
+                    full
+                };
+                sample.paint(c, lens, false);
+            }
+        }
+        c.color(bg, if p.glass && !preview { 0.63 } else { 0.87 });
+        cairo_paint(c.cr);
+        if p.glass {
+            let sheen = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
+            for (at, a) in [(0., 0.26), (0.37, 0.03), (0.75, 0.0), (1., 0.15)] {
+                cairo_pattern_add_color_stop_rgba(sheen, at, 1., 1., 1., a);
+            }
+            cairo_set_source(c.cr, sheen);
+            cairo_paint(c.cr);
+            cairo_pattern_destroy(sheen);
+        }
+        cairo_restore(c.cr);
+        c.rounded(x, y, pw, ph, radius);
+        c.color(0xffffff, if p.glass { 0.62 } else { 0.14 });
+        cairo_set_line_width(c.cr, s.max(1.) * if p.glass { 2. } else { 1. });
+        cairo_stroke(c.cr);
+        let inset = px(20);
         c.label(
-            &self.ui.stats.clock,
-            x + px(26),
-            y + px(42),
-            px(180),
-            px(27),
-            TEXT,
+            m.title(p),
+            x + px(30),
+            y + px(46),
+            pw - px(164),
+            px(24),
+            fg,
             false,
         );
+        let status = if m.error || (preview && tv.gallery.failed) {
+            p.tr("Ошибка", "Error").into()
+        } else if m.work.as_ref().is_some_and(|w| w.action) {
+            p.tr("Подождите", "Working").into()
+        } else if preview {
+            format!("{} / {}", m.row + 1, rows.len())
+        } else {
+            p.clock(&self.ui.stats.clock)
+        };
         c.label(
-            &self.ui.stats.date,
-            x + w - px(122),
-            y + px(42),
-            px(100),
-            px(20),
-            MUTED,
+            &status,
+            x + pw - px(145),
+            y + px(46),
+            px(128),
+            px(17),
+            secondary,
             true,
         );
-        for (i, (kind, title)) in items.iter().enumerate().skip(offset).take(count) {
-            let on = i == q.row;
-            let x = x + px(16);
-            let y = y + px(80 + 76 * (i - offset) as i32);
-            let w = w - px(32);
-            let h = px(66);
-            let window = matches!(kind, Item::Window(_));
-            let left = if window { w - px(74) } else { w };
-            let active = on && !q.close;
-            let fg = if active { DARK } else { TEXT };
-            c.pill(x, y, left, h, px(20), if active { MINT } else { 0x2b384a });
-            q.hits
-                .push((Rect::new(c.r.x + x, c.r.y + y, left, h), i, false));
-            if *kind == Item::Sound {
-                let (v, m) = q.volume.unwrap_or((0, false));
-                let label = if m {
-                    "Без звука"
-                } else {
-                    "Громкость"
-                };
-                c.label(label, x + px(20), y + px(22), px(194), px(17), fg, false);
-                let vol = if q.volume.is_some() {
-                    format!("‹   {v}%   ›")
-                } else {
-                    "‹    ›".into()
-                };
-                c.label(&vol, x + w - px(136), y + px(22), px(124), px(18), fg, true);
-                c.pill(x + px(20), y + px(45), w - px(40), px(6), px(3), 0x527278);
+        if keyboard {
+            c.label(
+                &"•".repeat(m.password.chars().count()),
+                x + inset,
+                y + px(95),
+                pw - 2 * inset,
+                px(22),
+                fg,
+                true,
+            );
+            for (i, key) in m.keyboard().iter().enumerate() {
+                let left = x + px(24 + (i % 8) as i32 * 72);
+                let top = y + px(131 + (i / 8) as i32 * 59);
+                let on = i == m.row;
                 c.pill(
-                    x + px(20),
-                    y + px(45),
-                    (w - px(40)) * v.min(100) as i32 / 100,
-                    px(6),
-                    px(3),
-                    if m { MUTED } else { fg },
-                );
-            } else {
-                let confirm = matches!(kind,Item::Window(id) if q.confirm==Some(*id));
-                c.label(
-                    if confirm {
-                        "Закрыть окно?"
+                    left,
+                    top,
+                    px(66),
+                    px(52),
+                    px(14),
+                    if on {
+                        accent
+                    } else if p.light {
+                        0xdde4ef
                     } else {
-                        title
+                        0x303e55
                     },
-                    x + px(20),
-                    y + h / 2,
-                    left - px(36),
-                    px(19),
-                    fg,
-                    false,
                 );
-                if window {
-                    let close = on && q.close;
-                    c.pill(
-                        x + left + px(8),
-                        y,
-                        h,
-                        h,
-                        px(20),
-                        if close { 0xff9b96 } else { 0x344256 },
-                    );
+                c.label(
+                    key,
+                    left,
+                    top + px(26),
+                    px(66),
+                    px(20),
+                    if on { DARK } else { fg },
+                    true,
+                );
+                m.hits
+                    .push((Rect::new(c.r.x + left, c.r.y + top, px(66), px(52)), i));
+            }
+        } else {
+            let start = if guide {
+                0
+            } else {
+                m.row.saturating_sub(count - 1)
+            };
+            for (i, row) in
+                rows.iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(if guide { rows.len() } else { count })
+            {
+                let on = i == m.row;
+                let small = guide && i >= 2;
+                let width = if small {
+                    (pw - 2 * inset - px(10)) / 2
+                } else {
+                    pw - 2 * inset
+                };
+                let left = x
+                    + inset
+                    + if small && i % 2 == 1 {
+                        width + px(10)
+                    } else {
+                        0
+                    };
+                let top = y + px(if small {
+                    226 + ((i - 2) / 2) as i32 * 73
+                } else {
+                    82 + (i - start) as i32 * if guide { 72 } else { 68 }
+                });
+                let height = px(if guide { 64 } else { 60 });
+                m.hits
+                    .push((Rect::new(c.r.x + left, c.r.y + top, width, height), i));
+                c.rounded(left, top, width, height, px(19));
+                if on {
+                    c.color(accent, 1.)
+                } else {
+                    c.color(fg, if p.light { 0.065 } else { 0.095 })
+                }
+                cairo_fill(c.cr);
+                let ink = if on { 0x101b2a } else { fg };
+                let sub = if on { ink } else { secondary };
+                let slider = match row.item {
+                    Volume => Some(m.status["volume"].as_i64().unwrap_or(0) as i32),
+                    Brightness => Some(p.brightness),
+                    Blur => Some(p.blur),
+                    _ => None,
+                };
+                let stacked = small && !row.value.is_empty() && row.value != "›";
+                let cy = if stacked || slider.is_some() {
+                    top + px(21)
+                } else {
+                    top + height / 2
+                };
+                let label_w = if stacked || row.value.is_empty() {
+                    width - px(36)
+                } else if row.value == "›" {
+                    width - px(54)
+                } else {
+                    width - px(191)
+                };
+                c.label(&row.name, left + px(18), cy, label_w, px(18), ink, false);
+                if row.item == Accent {
+                    for (n, color) in ACCENTS.iter().enumerate() {
+                        let cx = left + width - px(162 - n as i32 * 32);
+                        if n == p.accent {
+                            c.pill(cx - px(13), cy - px(13), px(26), px(26), px(13), ink)
+                        }
+                        c.pill(cx - px(9), cy - px(9), px(18), px(18), px(9), *color)
+                    }
+                } else if stacked {
                     c.label(
-                        if confirm { "✓" } else { "×" },
-                        x + left + px(8),
-                        y + h / 2,
-                        h,
-                        px(28),
-                        if close { DARK } else { TEXT },
+                        &row.value,
+                        left + px(18),
+                        top + px(44),
+                        width - px(36),
+                        px(15),
+                        sub,
+                        false,
+                    )
+                } else {
+                    let vw = if row.value == "›" { px(46) } else { px(170) };
+                    c.label(
+                        &row.value,
+                        left + width - vw,
+                        cy,
+                        vw,
+                        px(if row.value == "›" { 24 } else { 17 }),
+                        sub,
                         true,
+                    )
+                }
+                if let Some(value) = slider {
+                    let span = width - px(36);
+                    c.rounded(left + px(18), top + px(44), span, px(6), px(3));
+                    c.color(ink, 0.23);
+                    cairo_fill(c.cr);
+                    c.pill(
+                        left + px(18),
+                        top + px(44),
+                        span * value.clamp(0, 100) / 100,
+                        px(6),
+                        px(3),
+                        if on || p.light { ink } else { accent },
                     );
-                    q.hits.push((
-                        Rect::new(c.r.x + x + left + px(8), c.r.y + y, h, h),
-                        i,
-                        true,
-                    ));
                 }
             }
         }
+        p.tint(c);
     }
 }

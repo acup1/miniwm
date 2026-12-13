@@ -41,8 +41,8 @@ fn terminal(exec: &str) -> Option<Action> {
     Some(Action::Terminal(format!("exec {}", args.join(" "))))
 }
 
-pub(super) fn catalog(pins: &[(String, String)]) -> Vec<Application> {
-    let mut installed = installed();
+pub(super) fn catalog(pins: &[(String, String)], english: bool) -> Vec<Application> {
+    let mut installed = localized(english);
     let mut list = Vec::new();
     for (name, cmd) in pins {
         let exe = executable(cmd);
@@ -83,6 +83,9 @@ fn data_dirs() -> Vec<PathBuf> {
 }
 
 pub(super) fn installed() -> Vec<Application> {
+    localized(false)
+}
+fn localized(english: bool) -> Vec<Application> {
     let mut list = vec![];
     let mut seen = std::collections::HashSet::new();
     for dir in data_dirs() {
@@ -118,7 +121,9 @@ pub(super) fn installed() -> Vec<Application> {
             {
                 continue;
             }
-            if let Some(name) = value("Name[ru]=").or_else(|| value("Name=")) {
+            if let Some(name) =
+                value(if english { "Name[en]=" } else { "Name[ru]=" }).or_else(|| value("Name="))
+            {
                 let exec = value("Exec=").unwrap_or_default();
                 if name.is_empty() || (exec.is_empty() && value("DBusActivatable=") != Some("true"))
                 {

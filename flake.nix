@@ -10,6 +10,8 @@
       forSystems = f: eachLinux (system: f nixpkgs.legacyPackages.${system} self.packages.${system}.miniwm);
       testTools = pkgs: [
         pkgs.grim
+        pkgs.qrencode
+        pkgs.zbar
         pkgs.weston
         pkgs.procps
         pkgs.gst_all_1.gstreamer
@@ -52,7 +54,7 @@
           ln -s ${wm}/bin/{miniwm,miniwm-remote} .
           cp -r ${./tests} tests
           sh tests/smoke.sh
-          for test in runtime floating desktops mcp_stdio tv web remotes; do
+          for test in runtime floating desktops mcp_stdio tv settings web remotes; do
             python3 tests/$test.py
           done
           touch "$out"

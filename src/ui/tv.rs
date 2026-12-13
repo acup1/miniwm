@@ -5,7 +5,11 @@ pub struct Tv {
     pub enabled: bool,
     pub dedicated: bool,
     pub pointer_view: Option<usize>,
-    pub audio: Option<std::process::Child>,
+    pub prefs: preferences::Prefs,
+    pub(super) gallery: preferences::Gallery,
+    pub tab: usize,
+    nav: Option<usize>,
+    tabs: Vec<(Rect, usize)>,
     pub quick: Option<super::quick::Menu>,
     apps: Vec<apps::Application>,
     icons: std::collections::HashMap<String, Option<apps::Icon>>,
@@ -25,12 +29,14 @@ struct Card {
 impl App {
     pub unsafe fn start_tv_session(&mut self) -> Result<(), String> {
         self.ui.tv.dedicated = true;
+        self.ui.tv.prefs = preferences::Prefs::load();
+        self.ui.tv.gallery.request(&self.ui.tv.prefs.wallpaper);
         self.refresh_tv_apps();
         self.execute(Action::TvKey("home".into())).map(|_| ())
     }
     pub fn refresh_tv_apps(&mut self) {
         if self.ui.tv.dedicated {
-            self.ui.tv.apps = apps::catalog(&self.cfg.tv_apps);
+            self.ui.tv.apps = apps::catalog(&self.cfg.tv_apps, self.ui.tv.prefs.english);
             self.ui.tv.icons.clear();
         }
     }
@@ -151,6 +157,29 @@ impl App {
         }
     }
     fn cards(&self) -> Vec<Card> {
+        if self.ui.tv.dedicated && self.ui.tv.tab == 2 {
+            return self
+                .views
+                .iter()
+                .rev()
+                .filter(|v| v.window())
+                .map(|v| {
+                    let icon = self
+                        .ui
+                        .tv
+                        .apps
+                        .iter()
+                        .find(|a| a.matches(&v.label()))
+                        .map(|a| a.icon.clone())
+                        .unwrap_or_default();
+                    Card {
+                        title: v.title(),
+                        action: Action::FocusView(v.id),
+                        icon,
+                    }
+                })
+                .collect();
+        }
         if self.ui.tv.dedicated {
             return self
                 .ui
@@ -280,6 +309,17 @@ impl App {
             self.quick_click((*cur).x as _, (*cur).y as _);
             return;
         }
+        if let Some(&(_, tab)) = self
+            .ui
+            .tv
+            .tabs
+            .iter()
+            .find(|(r, _)| r.contains((*cur).x as _, (*cur).y as _))
+        {
+            self.ui.tv.nav = Some(tab);
+            self.remote("ok");
+            return;
+        }
         if let Some(&(_, i)) = self
             .ui
             .tv
@@ -287,6 +327,7 @@ impl App {
             .iter()
             .find(|(r, _)| r.contains((*cur).x as _, (*cur).y as _))
         {
+            self.ui.tv.nav = None;
             self.ui.tv.cursor = i;
             self.remote("ok");
         }
@@ -299,9 +340,13 @@ impl App {
     pub unsafe fn tv_key(&mut self, key: &str) -> Result<(), String> {
         self.ui.tv.pointer_view = None;
         self.repeat = None;
-        if key == "pair" {
-            let command = self.cfg.tv_pair.clone().ok_or("pairing unavailable")?;
-            self.open_tv_app(Action::Exec(command))?;
+        if matches!(key, "pair" | "settings") {
+            self.ui.help = None;
+            self.ui.overview = None;
+            if key == "pair" {
+                return self.pairing();
+            }
+            self.settings();
             return Ok(());
         }
         if key == "menu" && self.ui.tv.enabled {
@@ -326,9 +371,42 @@ impl App {
             self.ui.tv.launching = None;
             self.ui.tv.open = true;
             if key == "home" {
+                self.ui.tv.tab = 0;
+                self.ui.tv.nav = None;
                 self.ui.tv.cursor = 0;
             }
             return Ok(());
+        }
+        if self.ui.tv.open && self.ui.tv.dedicated {
+            let tv = &mut self.ui.tv;
+            if key == "back" {
+                tv.tab = 0;
+                tv.nav = None;
+                tv.cursor = 0;
+                return Ok(());
+            }
+            if let Some(i) = tv.nav {
+                match key {
+                    "left" => tv.nav = Some((i + 3) % 4),
+                    "right" => tv.nav = Some((i + 1) % 4),
+                    "ok" | "down" if i == 3 => self.settings(),
+                    "ok" | "down" => {
+                        tv.nav = None;
+                        tv.tab = i;
+                        tv.cursor = 0
+                    }
+                    _ => (),
+                }
+                return Ok(());
+            }
+            if key == "up" && (tv.tab == 0 || tv.cursor < 7) {
+                tv.nav = Some(tv.tab);
+                return Ok(());
+            }
+            if key == "down" && tv.tab == 0 {
+                tv.tab = 1;
+                return Ok(());
+            }
         }
         if key == "exit" || (key == "back" && self.ui.tv.open) {
             self.exit_tv();
@@ -343,7 +421,11 @@ impl App {
             if len == 0 {
                 return Ok(());
             }
-            let step = self.columns();
+            let step = if self.ui.tv.dedicated {
+                7
+            } else {
+                self.columns()
+            };
             let i = self.ui.tv.cursor.min(len - 1);
             self.ui.tv.cursor = match key {
                 "left" => (i + len - 1) % len,
@@ -401,12 +483,14 @@ impl App {
         let r = o.rect;
         let c = Canvas::new(r);
         let cards = self.cards();
+        if self.ui.tv.dedicated {
+            self.draw_home(&c, &cards);
+            self.paint_quick(&c);
+            c.show(self.ui.modal);
+            return;
+        }
         let columns = self.columns();
-        let rows = if self.ui.tv.dedicated && columns == 4 {
-            3
-        } else {
-            2
-        };
+        let rows = 2;
         let count = columns * rows;
         let tv = &mut self.ui.tv;
         tv.cursor = tv.cursor.min(cards.len().saturating_sub(1));
@@ -417,11 +501,7 @@ impl App {
         let x = r.w / 19;
         let (w, h) = (r.w - 2 * x, r.h);
         let step = w / columns as i32;
-        let line = if rows == 3 {
-            h * 26 / 100
-        } else {
-            h * 32 / 100
-        };
+        let line = h * 32 / 100;
         let gap = px(20);
         let gradient = cairo_pattern_create_linear(0., 0., r.w as f64, r.h as f64);
         cairo_pattern_add_color_stop_rgb(gradient, 0., 0.07, 0.15, 0.2);
@@ -432,7 +512,7 @@ impl App {
         c.label(
             &self.ui.stats.clock,
             x + w - px(120),
-            if rows == 3 { h / 16 } else { h / 8 },
+            h / 8,
             px(100),
             px(26),
             TEXT,
@@ -452,8 +532,7 @@ impl App {
         for (j, card) in cards.iter().enumerate().skip(page * count).take(count) {
             let on = j == tv.cursor;
             let left = x + step * (j % columns) as i32;
-            let y =
-                h * (if rows == 3 { 12 } else { 22 }) / 100 + line * (j % count / columns) as i32;
+            let y = h * (22) / 100 + line * (j % count / columns) as i32;
             let (cw, ch) = (step - gap, line - gap);
             let accent = [MINT, LILAC, 0xffcb98, 0x92c9fc][j % 4];
             let base = 0x263040;
@@ -469,85 +548,24 @@ impl App {
             );
 
             let label = if on { DARK } else { TEXT };
-            let cx = left + cw / 2;
-            let cy = y + (ch - px(38)) / 2;
-            if tv.dedicated {
-                if tv.icons.len() >= 128 && !tv.icons.contains_key(&card.icon) {
-                    tv.icons.clear();
-                }
-                let icon = tv
-                    .icons
-                    .entry(card.icon.clone())
-                    .or_insert_with(|| apps::Icon::find(&card.icon));
-                if let Some(icon) = icon {
-                    icon.paint(&c, cx, cy, px(94).min(ch / 2));
-                } else {
-                    let mark = if card.icon == "input-gaming" {
-                        "✚".into()
-                    } else {
-                        card.title
-                            .chars()
-                            .take(1)
-                            .collect::<String>()
-                            .to_uppercase()
-                    };
-                    c.pill(
-                        cx - px(40),
-                        cy - px(40),
-                        px(80),
-                        px(80),
-                        px(24),
-                        if on { DARK } else { accent },
-                    );
-                    c.label(
-                        &mark,
-                        cx - px(40),
-                        cy,
-                        px(80),
-                        px(40),
-                        if on { accent } else { DARK },
-                        true,
-                    );
-                }
-                c.label(
-                    &card.title,
-                    left + pad,
-                    y + ch - px(36),
-                    cw - 2 * pad,
-                    px(21),
-                    label,
-                    true,
-                );
-                if matches!(card.action, Action::FocusView(_)) {
-                    c.pill(
-                        cx - px(12),
-                        y + ch - px(13),
-                        px(24),
-                        px(4),
-                        px(2),
-                        if on { DARK } else { accent },
-                    );
-                }
-            } else {
-                c.label(
-                    &card.icon,
-                    left + pad,
-                    y + pad + px(24),
-                    px(68),
-                    px(38),
-                    if on { DARK } else { accent },
-                    false,
-                );
-                c.label(
-                    &card.title,
-                    left + pad,
-                    y + ch - px(42),
-                    cw - 2 * pad,
-                    px(23),
-                    label,
-                    false,
-                );
-            }
+            c.label(
+                &card.icon,
+                left + pad,
+                y + pad + px(24),
+                px(68),
+                px(38),
+                if on { DARK } else { accent },
+                false,
+            );
+            c.label(
+                &card.title,
+                left + pad,
+                y + ch - px(42),
+                cw - 2 * pad,
+                px(23),
+                label,
+                false,
+            );
             tv.hits.push((Rect::new(r.x + left, r.y + y, cw, ch), j));
         }
         let pages = cards.len().div_ceil(count);
@@ -566,5 +584,254 @@ impl App {
         }
         self.paint_quick(&c);
         c.show(self.ui.modal);
+    }
+    unsafe fn draw_home(&mut self, c: &Canvas, cards: &[Card]) {
+        let tv = &mut self.ui.tv;
+        let p = &tv.prefs;
+        let r = c.r;
+        let (w, h) = (r.w, r.h);
+        let s = (h as f64 / 720.).min(w as f64 / 1280.);
+        let px = |n: i32| (n as f64 * s).round() as i32;
+        let gutter = w / 17;
+        let accent = preferences::ACCENTS[p.accent];
+        tv.hits.clear();
+        tv.tabs.clear();
+        tv.cursor = tv.cursor.min(cards.len().saturating_sub(1));
+        c.color(0x0b1021, 1.);
+        cairo_paint(c.cr);
+        tv.gallery.paint(c, false);
+        let home = tv.tab == 0;
+        let gradient = |dx: f64, dy: f64, stops: &[(f64, f64)]| {
+            let g = cairo_pattern_create_linear(0., 0., dx, dy);
+            for &(pos, a) in stops {
+                cairo_pattern_add_color_stop_rgba(g, pos, 0.023, 0.037, 0.075, a)
+            }
+            cairo_set_source(c.cr, g);
+            cairo_paint(c.cr);
+            cairo_pattern_destroy(g);
+        };
+        gradient(w as _, 0., &[(0., 0.68), (0.54, 0.05), (1., 0.0)]);
+        if home {
+            gradient(
+                0.,
+                h as _,
+                &[
+                    (0., 0.64),
+                    (0.21, 0.),
+                    (0.52, 0.06),
+                    (0.73, 0.84),
+                    (1., 0.99),
+                ],
+            );
+        } else {
+            c.color(0x091121, 0.77);
+            cairo_paint(c.cr)
+        }
+        let nav_y = h / 11;
+        let mut left = gutter;
+        for (i, (text, width)) in [
+            (p.tr("Главная", "Home"), 135),
+            (p.tr("Приложения", "Apps"), 176),
+            (p.tr("Открытые", "Running"), 153),
+            ("⚙", 48),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let width = px(width);
+            let x = if i == 3 { w - gutter - px(192) } else { left };
+            let on = tv.nav == Some(i);
+            let selected = tv.tab == i;
+            if on || selected || i == 3 {
+                c.rounded(x, nav_y - px(22), width, px(44), px(22));
+                c.color(
+                    if on { accent } else { 0xffffff },
+                    if on {
+                        1.
+                    } else if selected {
+                        0.21
+                    } else {
+                        0.115
+                    },
+                );
+                cairo_fill(c.cr);
+            }
+            c.label(
+                text,
+                x,
+                nav_y,
+                width,
+                px(if i == 3 { 27 } else { 19 }),
+                if on {
+                    DARK
+                } else if selected {
+                    0xffffff
+                } else {
+                    TEXT
+                },
+                true,
+            );
+            tv.tabs
+                .push((Rect::new(r.x + x, r.y + nav_y - px(22), width, px(44)), i));
+            left += width + px(6);
+        }
+        c.label(
+            &p.clock(&self.ui.stats.clock),
+            w - gutter - px(138),
+            nav_y,
+            px(144),
+            px(22),
+            0xf5f8ff,
+            true,
+        );
+        if cards.is_empty() {
+            c.label(
+                if tv.tab == 2 {
+                    p.tr("Нет открытых приложений", "No running apps")
+                } else {
+                    p.tr("Нет установленных приложений", "No installed apps")
+                },
+                gutter,
+                h / 2,
+                w - 2 * gutter,
+                px(29),
+                TEXT,
+                false,
+            );
+            return;
+        }
+        if home {
+            let card = &cards[tv.cursor];
+            c.label(
+                &card.title,
+                gutter,
+                h * 40 / 100,
+                w * 55 / 100,
+                px(58),
+                0xffffff,
+                false,
+            );
+            let top = h * 49 / 100;
+            let name = if matches!(card.action, Action::FocusView(_)) {
+                p.tr("Продолжить", "Resume")
+            } else {
+                p.tr("Открыть", "Open")
+            };
+            let bw = px(198);
+            c.pill(
+                gutter,
+                top,
+                bw,
+                px(52),
+                px(26),
+                if p.light { 0xffffff } else { accent },
+            );
+            c.label(name, gutter, top + px(26), bw, px(19), 0x111a2b, true);
+            tv.hits
+                .push((Rect::new(r.x + gutter, r.y + top, bw, px(52)), tv.cursor));
+            c.label(
+                p.tr("Ваши приложения", "Your apps"),
+                gutter,
+                h * 70 / 100,
+                w / 2,
+                px(23),
+                TEXT,
+                false,
+            );
+        }
+        let step = (w - 2 * gutter) / 7;
+        let count = if home { 7 } else { 21 };
+        let start = if home {
+            tv.cursor
+                .saturating_sub(5)
+                .min(cards.len().saturating_sub(7))
+        } else {
+            tv.cursor / count * count
+        };
+        for (i, card) in cards.iter().enumerate().skip(start).take(count) {
+            let on = tv.cursor == i && tv.nav.is_none();
+            let cx = gutter + step / 2 + ((i - start) % 7) as i32 * step;
+            let cy = if home {
+                h * 83 / 100
+            } else {
+                h * (30 + ((i - start) / 7) as i32 * 24) / 100
+            };
+            let side = px(if on { 104 } else { 90 });
+            let round = |diameter: i32, colour: u32| {
+                c.pill(
+                    cx - diameter / 2,
+                    cy - diameter / 2,
+                    diameter,
+                    diameter,
+                    diameter / 2,
+                    colour,
+                )
+            };
+            if on {
+                round(side + px(14), accent);
+                round(side + px(7), 0x0b1423)
+            }
+            let base = [
+                0x243b58, 0x344055, 0x433859, 0x24474e, 0x3e3951, 0x244054, 0x31425e,
+            ][i % 7];
+            round(side, if p.light { 0xf6f7fc } else { base });
+            if tv.icons.len() >= 128 && !tv.icons.contains_key(&card.icon) {
+                tv.icons.clear()
+            }
+            let icon = tv
+                .icons
+                .entry(card.icon.clone())
+                .or_insert_with(|| apps::Icon::find(&card.icon));
+            if let Some(icon) = icon {
+                icon.paint(c, cx, cy, side * 7 / 10)
+            } else {
+                let mark = card
+                    .title
+                    .chars()
+                    .take(1)
+                    .collect::<String>()
+                    .to_uppercase();
+                c.label(
+                    &mark,
+                    cx - side / 2,
+                    cy,
+                    side,
+                    px(40),
+                    if p.light { DARK } else { 0xffffff },
+                    true,
+                )
+            }
+            let label_y = cy + px(77);
+            c.label(
+                &card.title,
+                cx - step / 2 + px(3),
+                label_y,
+                step - px(6),
+                px(16),
+                if on { 0xffffff } else { 0xcbd6e5 },
+                true,
+            );
+            if matches!(card.action, Action::FocusView(_)) {
+                c.pill(cx - px(12), label_y + px(16), px(24), px(4), px(2), accent)
+            }
+            tv.hits.push((
+                Rect::new(r.x + cx - step / 2, r.y + cy - px(58), step, px(150)),
+                i,
+            ));
+        }
+        if cards.len() > count {
+            let size = px(68);
+            let x = w - gutter - size;
+            let y = if home { h * 70 / 100 } else { h * 18 / 100 };
+            c.label(
+                &format!("{} / {}", tv.cursor + 1, cards.len()),
+                x - px(20),
+                y,
+                size + px(20),
+                px(16),
+                MUTED,
+                true,
+            )
+        }
     }
 }

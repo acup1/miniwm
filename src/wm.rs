@@ -513,10 +513,7 @@ impl App {
         self.pointer(0);
     }
     pub unsafe fn update(&mut self) {
-        if self.ui.due() {
-            self.refresh_volume();
-        }
-        if self.read_volume() || self.ui.due() {
+        if self.tick_settings() || self.ui.due() {
             self.redraw_ui();
         }
         self.children
@@ -972,7 +969,7 @@ impl App {
                 let c = &*self.host.cursor;
                 json!({"x":c.x,"y":c.y})
             });
-        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"pointer":pointer,"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
+        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"wallpaperReady":self.ui.tv.wallpaper_ready(),"cursorHidden":self.ui.tv.cursor_hidden(),"tab":self.ui.tv.tab,"panel":self.ui.tv.panel_state(),"preferences":self.ui.tv.prefs.json(),"pointer":pointer,"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
             "fullscreen":self.full,"outputs":outputs,"desktops":desktops,"windows":windows,"panels":panels})
     }
     fn status(&self) -> String {

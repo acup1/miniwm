@@ -1,6 +1,6 @@
 PREFIX ?= /usr/local
 
-miniwm: Cargo.toml Cargo.lock build.rs src/native.h $(wildcard src/*.rs src/ui/*.rs) miniwm.conf
+miniwm: Cargo.toml Cargo.lock build.rs src/native.h $(wildcard src/*.rs src/ui/*.rs src/ui/*.py src/ui/*.png) miniwm.conf
 	cargo build --locked --release
 	install -m755 target/release/miniwm $@
 
@@ -17,6 +17,7 @@ smoke: check
 	python3 tests/desktops.py
 	python3 tests/mcp_stdio.py
 	python3 tests/tv.py
+	python3 tests/settings.py
 	python3 tests/web.py
 	python3 tests/remotes.py
 

@@ -34,7 +34,9 @@ impl Host {
             0,
             |app, _, p| {
                 let e = &*p.cast::<wlr_seat_pointer_request_set_cursor_event>();
-                if (*app.host.seat).pointer_state.focused_client == e.seat_client {
+                if !app.ui.tv.cursor_hidden()
+                    && (*app.host.seat).pointer_state.focused_client == e.seat_client
+                {
                     wlr_cursor_set_surface(app.host.cursor, e.surface, e.hotspot_x, e.hotspot_y)
                 }
             },
@@ -338,6 +340,10 @@ unsafe fn key(app: &mut App, id: usize, p: *mut c_void) {
                 }
                 return;
             }
+            if app.password_key(xkb_state_key_get_one_sym((*kb).xkb_state, code + 8)) {
+                app.host.consumed.insert((id, code));
+                return;
+            }
             // Bluetooth HID remotes exposed as a regular libinput keyboard.
             if bind.is_none() {
                 let remote = match code {
@@ -483,6 +489,7 @@ impl App {
                     && self.ui.help.is_none()
                     && self.ui.overview.is_none()
                     && !self.ui.tv.open
+                    && self.ui.tv.quick.is_none()
             })
             .map(|v| (*v.tile.xdg).surface)
             .unwrap_or(null_mut());
@@ -607,13 +614,20 @@ impl App {
             surface = null_mut();
         }
         if !surface.is_null() {
+            if (*h.seat).pointer_state.focused_surface.is_null() {
+                wlr_cursor_set_xcursor(cur, h.theme, c"left_ptr".as_ptr());
+            }
             wlr_seat_pointer_notify_enter(h.seat, surface, x, y);
             if time != 0 {
                 wlr_seat_pointer_notify_motion(h.seat, time, x, y)
             }
         } else {
             wlr_seat_pointer_notify_clear_focus(h.seat);
-            wlr_cursor_set_xcursor(cur, h.theme, c"left_ptr".as_ptr());
+            if self.ui.tv.cursor_hidden() {
+                wlr_cursor_unset_image(cur)
+            } else {
+                wlr_cursor_set_xcursor(cur, h.theme, c"left_ptr".as_ptr());
+            }
         }
         while !node.is_null() && !(*node).parent.is_null() && (*node).parent != h.windows {
             node = &mut (*(*node).parent).node

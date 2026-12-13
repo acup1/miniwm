@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 
-KEYS = {"menu", "home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit"}
+KEYS = {"settings", "menu", "home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit"}
 
 
 def send(key):
@@ -74,7 +74,7 @@ nav button{background:transparent;min-height:42px;border:0;border-radius:16px;fo
 <button aria-label="Влево" data-k="left">←</button><button data-k="ok">OK</button>
 <button aria-label="Вправо" data-k="right">→</button><i></i><button aria-label="Вниз" data-k="down">↓</button></div>
 <div class="row"><button data-k="play">▶  /  Ⅱ</button><button data-k="stop">■  Esc</button></div>
-<footer><button data-k="menu">☰ Меню</button></footer></section><section id='items' hidden></section></main>
+<footer><button data-k="menu">☰ Меню</button><button data-k="settings">Настройки</button></footer></section><section id='items' hidden></section></main>
 <script>
 const statusLine = document.querySelector('#state');
 const token = location.hash.slice(1) || sessionStorage.getItem('miniWM');

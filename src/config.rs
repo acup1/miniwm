@@ -1,8 +1,9 @@
 use crate::native::*;
 use std::{collections::HashMap, ffi::CString, path::PathBuf};
 pub const DEFAULTS: &str = include_str!("../miniwm.conf");
-pub const TV_KEYS: [&str; 12] = [
+pub const TV_KEYS: [&str; 13] = [
     "home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit", "menu", "pair",
+    "settings",
 ];
 pub const LAYOUTS: [&str; 5] = ["auto", "wide", "tall", "mono", "floating"];
 #[derive(Clone, Copy, Debug)]

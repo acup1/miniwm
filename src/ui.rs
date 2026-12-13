@@ -15,6 +15,7 @@ use std::{
 
 mod apps;
 mod overview;
+mod preferences;
 mod quick;
 mod tv;
 pub const HEIGHT: i32 = 42;
@@ -66,6 +67,10 @@ impl Canvas {
             return;
         }
         self.color(color, 1.);
+        self.rounded(x, y, w, h, r);
+        cairo_fill(self.cr);
+    }
+    unsafe fn rounded(&self, x: i32, y: i32, w: i32, h: i32, r: i32) {
         let r = r.min(w / 2).min(h / 2);
         cairo_new_sub_path(self.cr);
         for (i, (a, b)) in [
@@ -86,7 +91,6 @@ impl Canvas {
                 i as f64 * FRAC_PI_2,
             );
         }
-        cairo_fill(self.cr);
     }
     unsafe fn label(&self, s: &str, x: i32, y: i32, w: i32, px: i32, color: u32, center: bool) {
         if w <= 0 {
@@ -444,7 +448,9 @@ impl App {
             self.draw_help();
         } else if self.ui.tv.open {
             self.draw_tv();
-        } else if self.ui.tv.quick.is_some() {
+        } else if self.ui.tv.quick.is_some()
+            || (self.ui.tv.enabled && (self.ui.tv.prefs.night || self.ui.tv.prefs.brightness < 100))
+        {
             if let Some(o) = self.host.outputs.get(self.desks.output - 1) {
                 let c = Canvas::new(o.rect);
                 self.paint_quick(&c);

@@ -32,7 +32,7 @@ use std::{
 const USAGE:&str="miniwm [-c FILE] [--tv] [--check] [--screencopy] | --defaults
 miniwm mcp [--display WAYLAND_DISPLAY]
 miniwm ctl workspaces | overview | maximize | place X Y WIDTH HEIGHT
-miniwm ctl tv | tv-key home|menu|pair|back|left|right|up|down|ok|play|stop|exit
+miniwm ctl tv | tv-key home|menu|settings|pair|back|left|right|up|down|ok|play|stop|exit
 miniwm ctl desktop N | send N | output N | move-output N | mode independent|linked|shared
 miniwm ctl select SLOT | focus-view ID | help | bar | state
 miniwm ctl status|terminal|next|prev|master|cycle|grow|shrink|fullscreen|panels|close|reload|quit

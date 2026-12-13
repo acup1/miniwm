@@ -105,7 +105,7 @@ rustPlatform.buildRustPackage {
   ];
 
   postPatch = ''
-    substituteInPlace src/terminal.rs src/wm.rs src/config.rs miniwm.conf \
+    substituteInPlace src/terminal.rs src/wm.rs src/config.rs src/ui/quick.rs miniwm.conf \
       --replace-fail /bin/sh ${runtimeShell}
   '';
 
@@ -125,7 +125,7 @@ rustPlatform.buildRustPackage {
       --suffix PATH : "${lib.makeBinPath [ qrencode libcec ]}"
     wrapProgram "$out/bin/miniwm" \
       --prefix GST_PLUGIN_PATH_1_0 : "${GST_PLUGIN_PATH_1_0}" \
-      --suffix PATH : "${lib.makeBinPath [ glib.bin procps librsvg ]}" \
+      --suffix PATH : "${lib.makeBinPath [ glib.bin procps librsvg python3 ]}" \
       --suffix XCURSOR_PATH : "${cursorPath}" \
       --run 'if [[ ! -r /etc/fonts/fonts.conf ]]; then export FONTCONFIG_FILE="''${FONTCONFIG_FILE:-${fonts}}"; fi'
     install -Dm644 -t "$out/share/miniwm" miniwm.conf examples/*
