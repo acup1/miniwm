@@ -17,6 +17,7 @@ smoke: check
 	python3 tests/desktops.py
 	python3 tests/mcp_stdio.py
 	python3 tests/tv.py
+	python3 tests/guide.py
 	python3 tests/settings.py
 	python3 tests/web.py
 	python3 tests/remotes.py

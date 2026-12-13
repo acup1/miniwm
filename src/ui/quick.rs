@@ -102,7 +102,6 @@ pub struct Menu {
     qr: Option<Picture>,
     qr_rx: Option<Receiver<Option<Picture>>>,
     expiry: Option<Instant>,
-    capture: Option<Picture>,
     blurred: Option<Picture>,
     glass: Option<(Rect, bool, Picture)>,
     size: (i32, i32),
@@ -127,24 +126,28 @@ impl tv::Tv {
     }
 }
 impl Menu {
-    unsafe fn paint_panel(&mut self, c: &Canvas, p: &Prefs, panel: Rect, s: f64) {
+    unsafe fn paint_panel(&mut self, c: &Canvas, p: &Prefs, panel: Rect, s: f64, live: bool) {
         let Rect { x, y, w: pw, h: ph } = panel;
         let px = |n: i32| (n as f64 * s).round() as i32;
         let radius = px(34);
         let preview = self.page == Wallpapers;
         let glass = p.glass && pw >= 2 && ph >= 2;
-        if self.blurred.is_none() {
-            self.glass = None;
-            self.blurred = Some(Picture::blur(c, p.blur));
-        }
-        let sample = self.blurred.as_mut().unwrap();
-        if glass
-            && !self
-                .glass
-                .as_ref()
-                .is_some_and(|(r, light, _)| *r == panel && *light == p.light)
-        {
-            self.glass = Some((panel, p.light, sample.glass(c, panel, radius, p.light)));
+        // A client is already composited by wlroots below the overlay. Only
+        // cache backgrounds drawn by miniWM itself (Home and wallpaper preview).
+        if !live {
+            if self.blurred.is_none() {
+                self.glass = None;
+                self.blurred = Some(Picture::blur(c, p.blur));
+            }
+            if glass
+                && !self
+                    .glass
+                    .as_ref()
+                    .is_some_and(|(r, light, _)| *r == panel && *light == p.light)
+            {
+                let sample = self.blurred.as_mut().unwrap();
+                self.glass = Some((panel, p.light, sample.glass(c, panel, radius, p.light)));
+            }
         }
         c.color(
             0x030713,
@@ -170,7 +173,16 @@ impl Menu {
         cairo_save(c.cr);
         cairo_clip(c.cr);
         if glass {
-            self.glass.as_mut().unwrap().2.paint(c, panel, false);
+            if live {
+                // A translucent tint and the same sheen and rim keep the panel
+                // legible without reading back or uploading video frames.
+                let tint = if p.light { 0xf0f6ff } else { 0x0d1421 };
+                let base = if p.light { 0.70 } else { 0.54 };
+                c.color(tint, base + 0.0015 * f64::from(p.blur));
+                cairo_paint(c.cr);
+            } else {
+                self.glass.as_mut().unwrap().2.paint(c, panel, false);
+            }
             let sheen = cairo_pattern_create_linear(x as _, y as _, (x + pw) as _, (y + ph) as _);
             for (at, a) in [(0., 0.13), (0.36, 0.025), (0.73, 0.0), (1., 0.075)] {
                 cairo_pattern_add_color_stop_rgba(sheen, at, 1., 1., 1., a);
@@ -179,7 +191,12 @@ impl Menu {
             cairo_paint(c.cr);
             cairo_pattern_destroy(sheen);
         } else {
-            sample.paint(c, Rect::new(0, 0, c.r.w, c.r.h), false);
+            if !live {
+                self.blurred
+                    .as_mut()
+                    .unwrap()
+                    .paint(c, Rect::new(0, 0, c.r.w, c.r.h), false);
+            }
             let bg = if p.light { 0xf3f6ff } else { 0x111726 };
             c.color(bg, 0.87);
             cairo_paint(c.cr);
@@ -909,36 +926,26 @@ impl App {
         let s = (w as f64 / 1040.).min(h as f64 / 720.);
         let px = |n: i32| (n as f64 * s).round() as i32;
         if m.size != (w, h) {
-            m.capture = None;
             m.blurred = None;
             m.size = (w, h)
         }
-        if !tv.open && m.capture.is_none() {
-            m.capture = self
-                .host
-                .backdrop(self.desks.output - 1)
-                .map(Picture::frame);
-        }
+        let live = !tv.open && m.page != Wallpapers;
         if m.page == Wallpapers {
             tv.gallery.paint(c, true)
-        } else if !tv.open {
-            if let Some(pic) = m.capture.as_mut() {
-                pic.paint(c, full, false)
-            } else {
-                tv.gallery.paint(c, false)
-            }
         }
         if m.page == Qr {
             let size = px(432).min(w.min(h) * 3 / 4);
             if p.glass {
                 let side = size + 2 * px(28);
                 let panel = Rect::new((w - side) / 2, (h - side) / 2, side, side);
-                m.paint_panel(c, p, panel, s);
+                m.paint_panel(c, p, panel, s, live);
             } else {
-                let blur = m
-                    .blurred
-                    .get_or_insert_with(|| Picture::blur(c, p.blur.max(70)));
-                blur.paint(c, full, false);
+                if !live {
+                    let blur = m
+                        .blurred
+                        .get_or_insert_with(|| Picture::blur(c, p.blur.max(70)));
+                    blur.paint(c, full, false);
+                }
                 c.color(0x040917, 0.42);
                 cairo_paint(c.cr);
             }
@@ -979,7 +986,7 @@ impl App {
         let secondary = if p.light { 0x384459 } else { 0xcad3e6 };
         let preview = m.page == Wallpapers;
         let panel = Rect::new(x, y, pw, ph);
-        m.paint_panel(c, p, panel, s);
+        m.paint_panel(c, p, panel, s, live);
         let inset = px(20);
         c.label(
             m.title(p),
