@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod apps;
 mod overview;
+mod quick;
 mod tv;
 pub const HEIGHT: i32 = 42;
 const MINT: u32 = 0x8fe6d4;
@@ -261,7 +263,7 @@ impl Ui {
 impl App {
     pub unsafe fn redraw_ui(&mut self) {
         if self.ui.due() {
-            if self.cfg.bar || self.ui.tv.open {
+            if self.cfg.bar || self.ui.tv.open || self.ui.tv.quick.is_some() {
                 self.ui.stats.refresh(self.ui.last.elapsed().as_secs_f64());
             }
             self.ui.last = Instant::now();
@@ -442,6 +444,12 @@ impl App {
             self.draw_help();
         } else if self.ui.tv.open {
             self.draw_tv();
+        } else if self.ui.tv.quick.is_some() {
+            if let Some(o) = self.host.outputs.get(self.desks.output - 1) {
+                let c = Canvas::new(o.rect);
+                self.paint_quick(&c);
+                c.show(self.ui.modal);
+            }
         }
     }
 }

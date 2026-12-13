@@ -104,7 +104,7 @@ impl Host {
                 }
                 return;
             }
-            if app.ui.tv.open {
+            if app.ui.tv.open || app.ui.tv.quick.is_some() {
                 if down {
                     app.click_tv();
                 }
@@ -180,7 +180,7 @@ impl Host {
                 });
                 return;
             }
-            if app.ui.tv.open {
+            if app.ui.tv.open || app.ui.tv.quick.is_some() {
                 app.remote(if ev.delta < 0. { "left" } else { "right" });
                 return;
             }
@@ -208,8 +208,9 @@ impl Host {
             app.host.swipe = (e.fingers == 3
                 && app.ui.help.is_none()
                 && app.ui.overview.is_none()
-                && !app.ui.tv.open)
-                .then_some((0., 0.));
+                && !app.ui.tv.open
+                && app.ui.tv.quick.is_none())
+            .then_some((0., 0.));
         });
         self.watch(&raw mut (*cursor).events.swipe_update, 0, |app, _, p| {
             let e = &*p.cast::<wlr_pointer_swipe_update_event>();
@@ -341,7 +342,8 @@ unsafe fn key(app: &mut App, id: usize, p: *mut c_void) {
             if bind.is_none() {
                 let remote = match code {
                     KEY_HOMEPAGE => Some("home"),
-                    KEY_HOME | KEY_MENU if app.ui.tv.enabled => Some("home"),
+                    KEY_HOME if app.ui.tv.enabled => Some("home"),
+                    KEY_MENU if app.ui.tv.enabled => Some("menu"),
                     KEY_BACK | KEY_ESC if app.ui.tv.enabled => Some("back"),
                     KEY_OK | KEY_SELECT if app.ui.tv.enabled => Some("ok"),
                     KEY_PLAYPAUSE | KEY_PLAY if app.ui.tv.enabled => Some("play"),
@@ -354,10 +356,15 @@ unsafe fn key(app: &mut App, id: usize, p: *mut c_void) {
                     return;
                 }
             }
-            if app.ui.tv.open
+            if (app.ui.tv.open || app.ui.tv.quick.is_some())
                 && !matches!(
                     bind,
-                    Some(crate::config::Action::Tv | crate::config::Action::Help)
+                    Some(
+                        crate::config::Action::Tv
+                            | crate::config::Action::TvKey(_)
+                            | crate::config::Action::Help
+                            | crate::config::Action::Exec(_)
+                    )
                 )
             {
                 app.host.consumed.insert((id, code));

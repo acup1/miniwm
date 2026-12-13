@@ -53,58 +53,6 @@ unsafe extern "C" fn copy_buffer(buf: Sprite, _: i32, _: i32, ctx: *mut c_void) 
     );
 }
 
-fn applications() -> Vec<(String, Action)> {
-    let mut list = vec![];
-    let home = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local/share")
-        });
-    let dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    let mut seen = std::collections::HashSet::new();
-    for dir in std::iter::once(home).chain(std::env::split_paths(&dirs)) {
-        let Ok(entries) = fs::read_dir(dir.join("applications")) else {
-            continue;
-        };
-        for file in entries.flatten() {
-            let path = file.path();
-            if !path.is_absolute()
-                || !path.extension().is_some_and(|e| e == "desktop")
-                || !seen.insert(file.file_name())
-            {
-                continue;
-            }
-            if !path
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() < 256 * 1024)
-            {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let lines = text
-                .lines()
-                .skip_while(|l| *l != "[Desktop Entry]")
-                .skip(1)
-                .take_while(|l| !l.starts_with('['));
-            let value = |k: &str| lines.clone().find_map(|l| l.strip_prefix(k));
-            if value("Type=") != Some("Application")
-                || value("Hidden=") == Some("true")
-                || value("NoDisplay=") == Some("true")
-            {
-                continue;
-            }
-            if let Some(name) = value("Name[ru]=").or_else(|| value("Name=")) {
-                list.push((name.to_owned(), Action::DesktopFile(path)));
-            }
-        }
-    }
-    list.sort_by(|a, b| a.0.cmp(&b.0));
-    list
-}
 impl App {
     pub fn toggle_overview(&mut self, desktops: bool) {
         self.repeat = None;
@@ -126,7 +74,11 @@ impl App {
                     .iter()
                     .map(|(name, cmd)| (name.clone(), Action::Exec(cmd.clone()))),
             );
-            apps.extend(applications());
+            apps.extend(
+                super::apps::installed()
+                    .into_iter()
+                    .map(|app| (app.name, app.action)),
+            );
         }
         let choice = if desktops {
             self.desks.key().1 as usize - 1

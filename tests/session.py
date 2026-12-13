@@ -8,7 +8,8 @@ from PIL import Image
 
 
 class Session:
-    def __init__(self, conf="bind Super+v split right\n"):
+    def __init__(self, conf="bind Super+v split right\n", *, tv=False):
+        self.tv = tv
         self.temp = TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.config = self.root / "config"
@@ -20,8 +21,10 @@ class Session:
                    WLR_HEADLESS_OUTPUTS="2", WLR_RENDERER="pixman", LANG="C.UTF-8")
         for key in ("WAYLAND_SOCKET", "DISPLAY", "WAYLAND_DISPLAY"):
             env.pop(key, None)
+        if self.tv:
+            env.update(XDG_DATA_HOME=str(self.root / "share"), XDG_DATA_DIRS=str(self.root / "other"))
         self.env = dict(env, WAYLAND_DISPLAY="wayland-0")
-        self.wm = sp.Popen(["./miniwm", "--screencopy", "-c", self.config], env=env)
+        self.wm = sp.Popen(["./miniwm", *(["--tv"] if self.tv else []), "--screencopy", "-c", self.config], env=env)
         for _ in range(100):
             if (self.root / "wayland-0.miniwm").exists():
                 return self

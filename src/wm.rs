@@ -314,6 +314,7 @@ impl App {
         self.change_mode(next.mode);
         self.desks.configure(next.tiling.clone());
         self.cfg = next;
+        self.refresh_tv_apps();
         unsafe { self.arrange() }
     }
     unsafe fn reserve_panels(
@@ -510,6 +511,9 @@ impl App {
     }
     pub unsafe fn update(&mut self) {
         if self.ui.due() {
+            self.refresh_volume();
+        }
+        if self.read_volume() || self.ui.due() {
             self.redraw_ui();
         }
         self.children
@@ -653,6 +657,9 @@ impl App {
                 | Focus(_)
                 | Panels
         ) {
+            if self.ui.tv.dedicated {
+                return Err("unavailable in a TV session".into());
+            }
             self.exit_tv();
         }
         match action {
@@ -953,7 +960,7 @@ impl App {
                 "bounds":v.filter(|v|v.tile.visible).map(|v|rect(v.tile.target))})
             })
             .collect();
-        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
+        json!({"workspaceOverview":self.ui.overview.as_ref().is_some_and(|o|o.desktops),"overview":self.ui.overview.is_some(),"tv":{"quick":self.ui.tv.quick.is_some(),"dedicated":self.ui.tv.dedicated,"enabled":self.ui.tv.enabled,"menu":self.ui.tv.open,"selection":self.ui.tv.cursor},"help":self.ui.help.is_some(),"bar":self.cfg.bar,"mode":d.mode.name(),"output":d.output,"desktop":d.key().1,"slot":self.active(),
             "fullscreen":self.full,"outputs":outputs,"desktops":desktops,"windows":windows,"panels":panels})
     }
     fn status(&self) -> String {

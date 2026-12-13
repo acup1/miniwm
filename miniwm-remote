@@ -13,7 +13,7 @@ import socket
 import subprocess
 import sys
 
-KEYS = {"home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit"}
+KEYS = {"menu", "home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit"}
 
 
 def send(key):
@@ -72,7 +72,7 @@ nav button{background:transparent;min-height:42px;border:0;border-radius:16px;fo
 <button aria-label="Влево" data-k="left">←</button><button data-k="ok">OK</button>
 <button aria-label="Вправо" data-k="right">→</button><i></i><button aria-label="Вниз" data-k="down">↓</button></div>
 <div class="row"><button data-k="play">▶  /  Ⅱ</button><button data-k="stop">■  Esc</button></div>
-<footer><button data-k="exit">Выйти из ТВ</button></footer></section><section id='items' hidden></section></main>
+<footer><button data-k="menu">☰ Меню</button></footer></section><section id='items' hidden></section></main>
 <script>
 const statusLine = document.querySelector('#state');
 const token = location.hash.slice(1) || sessionStorage.getItem('miniWM');
@@ -221,10 +221,10 @@ def web(args):
 BUTTONS = {
     103: "up", 108: "down", 105: "left", 106: "right",
     28: "ok", 96: "ok", 352: "ok", 353: "ok", 1: "back", 158: "back",
-    102: "home", 172: "home", 139: "home", 164: "play", 207: "play", 166: "stop",
+    102: "home", 172: "home", 139: "menu", 164: "play", 207: "play", 166: "stop",
     544: "up", 545: "down", 546: "left", 547: "right",
     304: "ok", 305: "back", 307: "play", 308: "stop",
-    314: "exit", 315: "home", 316: "home",
+    314: "exit", 315: "home", 316: "menu",
 }
 EVENT = struct.Struct("@llHHi")
 CEC = {

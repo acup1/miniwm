@@ -22,7 +22,7 @@ fn local(root: Option<&Path>, arg: &str) -> Result<CString, String> {
     }
     CString::new(file.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())
 }
-unsafe fn image(p: *mut GdkPixbuf) -> Result<Frame, String> {
+pub(crate) unsafe fn image(p: *mut GdkPixbuf) -> Result<Frame, String> {
     if p.is_null() {
         return Err("cannot decode image".into());
     }
@@ -64,32 +64,32 @@ unsafe fn inline_png(data: &str) -> Result<Frame, String> {
     if bytes.is_null() {
         return Err("invalid base64".into());
     }
-    let result = (|| {
-        let d = slice::from_raw_parts(bytes, len as usize);
-        if d.len() < 24
-            || !d.starts_with(b"\x89PNG\r\n\x1a\n")
-            || !dimensions(
-                i32::from_be_bytes(d[16..20].try_into().unwrap()),
-                i32::from_be_bytes(d[20..24].try_into().unwrap()),
-            )
-        {
-            return Err("invalid or oversized PNG".into());
-        }
-        let loader = gdk_pixbuf_loader_new_with_type(c"png".as_ptr(), null_mut());
-        if loader.is_null() {
-            return Err("missing PNG loader".into());
-        }
-        let wrote = gdk_pixbuf_loader_write(loader, bytes, len, null_mut());
-        let closed = gdk_pixbuf_loader_close(loader, null_mut());
-        let result = if wrote != 0 && closed != 0 {
-            image(gdk_pixbuf_loader_get_pixbuf(loader))
-        } else {
-            Err("PNG decode failed".into())
-        };
-        g_object_unref(loader.cast());
-        result
-    })();
+    let result = png(slice::from_raw_parts(bytes, len as usize));
     g_free(bytes.cast());
+    result
+}
+pub(crate) unsafe fn png(d: &[u8]) -> Result<Frame, String> {
+    if d.len() < 24
+        || !d.starts_with(b"\x89PNG\r\n\x1a\n")
+        || !dimensions(
+            i32::from_be_bytes(d[16..20].try_into().unwrap()),
+            i32::from_be_bytes(d[20..24].try_into().unwrap()),
+        )
+    {
+        return Err("invalid or oversized PNG".into());
+    }
+    let loader = gdk_pixbuf_loader_new_with_type(c"png".as_ptr(), null_mut());
+    if loader.is_null() {
+        return Err("missing PNG loader".into());
+    }
+    let wrote = gdk_pixbuf_loader_write(loader, d.as_ptr(), d.len() as _, null_mut());
+    let closed = gdk_pixbuf_loader_close(loader, null_mut());
+    let result = if wrote != 0 && closed != 0 {
+        image(gdk_pixbuf_loader_get_pixbuf(loader))
+    } else {
+        Err("PNG decode failed".into())
+    };
+    g_object_unref(loader.cast());
     result
 }
 

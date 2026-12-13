@@ -29,10 +29,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE:&str="miniwm [-c FILE] [--check] [--screencopy] | --defaults
+const USAGE:&str="miniwm [-c FILE] [--tv] [--check] [--screencopy] | --defaults
 miniwm mcp [--display WAYLAND_DISPLAY]
 miniwm ctl workspaces | overview | maximize | place X Y WIDTH HEIGHT
-miniwm ctl tv | tv-key home|back|left|right|up|down|ok|play|stop|exit
+miniwm ctl tv | tv-key home|menu|pair|back|left|right|up|down|ok|play|stop|exit
 miniwm ctl desktop N | send N | output N | move-output N | mode independent|linked|shared
 miniwm ctl select SLOT | focus-view ID | help | bar | state
 miniwm ctl status|terminal|next|prev|master|cycle|grow|shrink|fullscreen|panels|close|reload|quit
@@ -104,7 +104,7 @@ unsafe fn request(app: &mut App, path: &Path, line: &str) -> Result<String, Stri
         a => app.execute(a),
     }
 }
-unsafe fn run(cfg: Config, path: PathBuf, capture: bool) -> Result<(), String> {
+unsafe fn run(cfg: Config, path: PathBuf, capture: bool, tv: bool) -> Result<(), String> {
     let app = Box::into_raw(Box::new(App::new(cfg)));
     let name = (*app).host.attach(app, capture);
     let sock_path = endpoint(&name).map_err(|e| e.to_string())?;
@@ -122,7 +122,15 @@ unsafe fn run(cfg: Config, path: PathBuf, capture: bool) -> Result<(), String> {
             return Err("cannot start backend".into());
         }
         eprintln!("miniwm: WAYLAND_DISPLAY={name}");
-        if let Some(cmd) = (*app).cfg.startup.clone() {
+        if tv {
+            (*app).start_tv_session()?;
+        }
+        if let Some(cmd) = (*app)
+            .cfg
+            .startup
+            .clone()
+            .filter(|cmd| !tv || matches!(cmd, Action::Exec(_)))
+        {
             (*app).execute(cmd)?;
         }
         let mut last = stamp(&path);
@@ -194,11 +202,12 @@ fn start() -> Result<(), String> {
         print!("{}", ctl(&args[1..].join(" ")).map_err(|e| e.to_string())?);
         return Ok(());
     }
-    let (mut check, mut capture, mut file) = (false, false, None);
+    let (mut check, mut capture, mut file, mut tv) = (false, false, None, false);
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-c" => file = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--tv" => tv = true,
             "--check" => check = true,
             "--screencopy" => capture = true,
             "--defaults" => {
@@ -231,7 +240,7 @@ fn start() -> Result<(), String> {
         );
         return Ok(());
     }
-    unsafe { run(cfg, path, capture) }
+    unsafe { run(cfg, path, capture, tv) }
 }
 fn main() {
     unsafe {

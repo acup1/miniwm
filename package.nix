@@ -16,6 +16,7 @@
   pango,
   cairo,
   gdk-pixbuf,
+  librsvg,
   gst_all_1,
   glib,
   procps,
@@ -43,6 +44,9 @@ let
     # libinput 1.31 added a switch that wlroots 0.18 cannot represent.
     # Ignore it instead of reporting a spurious lid toggle.
     postPatch = ''
+      # C23 strchr preserves the input qualifier on newer glibc.
+      substituteInPlace xcursor/xcursor.c \
+        --replace-fail 'char *colon = strchr(path,' 'const char *colon = strchr(path,'
       substituteInPlace backend/libinput/switch.c \
         --replace-fail 'case LIBINPUT_SWITCH_LID:' \
           'case LIBINPUT_SWITCH_KEYPAD_SLIDE: return;
@@ -121,7 +125,7 @@ rustPlatform.buildRustPackage {
       --suffix PATH : "${lib.makeBinPath [ qrencode libcec ]}"
     wrapProgram "$out/bin/miniwm" \
       --prefix GST_PLUGIN_PATH_1_0 : "${GST_PLUGIN_PATH_1_0}" \
-      --suffix PATH : "${lib.makeBinPath [ glib.bin procps ]}" \
+      --suffix PATH : "${lib.makeBinPath [ glib.bin procps librsvg ]}" \
       --suffix XCURSOR_PATH : "${cursorPath}" \
       --run 'if [[ ! -r /etc/fonts/fonts.conf ]]; then export FONTCONFIG_FILE="''${FONTCONFIG_FILE:-${fonts}}"; fi'
     install -Dm644 -t "$out/share/miniwm" miniwm.conf examples/*

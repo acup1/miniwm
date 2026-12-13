@@ -3,6 +3,11 @@ use super::*;
 #[derive(Default)]
 pub struct Tv {
     pub enabled: bool,
+    pub dedicated: bool,
+    pub audio: Option<std::process::Child>,
+    pub quick: Option<super::quick::Menu>,
+    apps: Vec<apps::Application>,
+    icons: std::collections::HashMap<String, Option<apps::Icon>>,
     pub open: bool,
     pub cursor: usize,
     pub launching: Option<Instant>,
@@ -17,6 +22,35 @@ struct Card {
     action: Action,
 }
 impl App {
+    pub unsafe fn start_tv_session(&mut self) -> Result<(), String> {
+        self.ui.tv.dedicated = true;
+        self.refresh_tv_apps();
+        self.execute(Action::TvKey("home".into())).map(|_| ())
+    }
+    pub fn refresh_tv_apps(&mut self) {
+        if self.ui.tv.dedicated {
+            self.ui.tv.apps = apps::catalog(&self.cfg.tv_apps);
+            self.ui.tv.icons.clear();
+        }
+    }
+    fn tv_app_action(&self, app: &apps::Application) -> Action {
+        self.views
+            .iter()
+            .rev()
+            .find(|v| v.window() && app.matches(&v.label()))
+            .map(|v| Action::FocusView(v.id))
+            .unwrap_or_else(|| app.action.clone())
+    }
+    unsafe fn open_tv_app(&mut self, action: Action) -> Result<String, String> {
+        self.ui.tv.quick = None;
+        if matches!(action, Action::Exec(_) | Action::DesktopFile(_)) {
+            self.ui.tv.launching = Some(Instant::now());
+        } else {
+            self.ui.tv.open = false;
+        }
+        self.execute(action)
+    }
+
     // Remote labels are untrusted plain text. Opaque keys expire when the
     // configured command changes, so stale buttons cannot run its replacement.
     pub unsafe fn remote_request(&mut self, cmd: &str) -> Result<String, String> {
@@ -24,6 +58,11 @@ impl App {
         use std::hash::BuildHasher;
         let token = |item: &(String, String)| self.remote_ids.hash_one(item).to_string();
         let window = |id: usize| self.remote_ids.hash_one(id).to_string();
+        let app_id = |app: &apps::Application| {
+            self.remote_ids
+                .hash_one((&app.name, format!("{:?}", app.action)))
+                .to_string()
+        };
         if cmd == "list" {
             let buttons = |items: &[(String, String)]| {
                 items
@@ -41,8 +80,18 @@ impl App {
                     })
                 })
                 .collect::<Vec<_>>();
-            let mut apps = buttons(&self.cfg.tv_apps);
-            apps.push(json!({"id":"0","title":"Новый терминал"}));
+            let apps = if self.ui.tv.dedicated {
+                self.ui
+                    .tv
+                    .apps
+                    .iter()
+                    .map(|app| json!({"id":app_id(app),"title":app.name}))
+                    .collect()
+            } else {
+                let mut apps = buttons(&self.cfg.tv_apps);
+                apps.push(json!({"id":"0","title":"Новый терминал"}));
+                apps
+            };
             return Ok(
                 json!({"apps":apps,"commands":buttons(&self.cfg.tv_commands),"windows":windows})
                     .to_string(),
@@ -50,6 +99,16 @@ impl App {
         }
         let (verb, id) = cmd.split_once(' ').ok_or("missing id")?;
         match verb {
+            "launch" if self.ui.tv.dedicated => {
+                let app = self
+                    .ui
+                    .tv
+                    .apps
+                    .iter()
+                    .find(|app| app_id(app) == id)
+                    .ok_or("unknown action")?;
+                self.open_tv_app(self.tv_app_action(app))
+            }
             "launch" if id == "0" => {
                 self.tv_key("home")?;
                 self.ui.tv.open = false;
@@ -84,14 +143,26 @@ impl App {
                     self.arrange();
                     Ok("ok\n".into())
                 } else {
-                    self.ui.tv.open = false;
-                    self.execute(Action::FocusView(id))
+                    self.open_tv_app(Action::FocusView(id))
                 }
             }
             _ => Err("unknown remote action".into()),
         }
     }
     fn cards(&self) -> Vec<Card> {
+        if self.ui.tv.dedicated {
+            return self
+                .ui
+                .tv
+                .apps
+                .iter()
+                .map(|app| Card {
+                    title: app.name.clone(),
+                    icon: app.icon.clone(),
+                    action: self.tv_app_action(app),
+                })
+                .collect();
+        }
         let mut cards = Vec::new();
         for (title, command) in &self.cfg.tv_apps {
             cards.push(Card {
@@ -170,7 +241,7 @@ impl App {
         }
     }
     pub fn exit_tv(&mut self) {
-        if !self.ui.tv.enabled {
+        if self.ui.tv.dedicated || !self.ui.tv.enabled {
             return;
         }
         let tv = std::mem::take(&mut self.ui.tv);
@@ -204,6 +275,10 @@ impl App {
     }
     pub unsafe fn click_tv(&mut self) {
         let cur = self.host.cursor;
+        if self.ui.tv.quick.is_some() {
+            self.quick_click((*cur).x as _, (*cur).y as _);
+            return;
+        }
         if let Some(&(_, i)) = self
             .ui
             .tv
@@ -222,6 +297,26 @@ impl App {
     }
     pub unsafe fn tv_key(&mut self, key: &str) -> Result<(), String> {
         self.repeat = None;
+        if key == "pair" {
+            let command = self.cfg.tv_pair.clone().ok_or("pairing unavailable")?;
+            self.open_tv_app(Action::Exec(command))?;
+            return Ok(());
+        }
+        if key == "menu" && self.ui.tv.enabled {
+            self.ui.help = None;
+            self.toggle_quick();
+            return Ok(());
+        }
+        let key = if key == "menu" || (key == "exit" && self.ui.tv.dedicated) {
+            "home"
+        } else {
+            key
+        };
+        if key == "home" {
+            self.ui.tv.quick = None;
+        } else if self.ui.tv.quick.is_some() {
+            return self.quick_key(key);
+        }
         if key == "home" || (key == "back" && self.ui.tv.enabled && !self.ui.tv.open) {
             self.ui.help = None;
             self.ui.overview = None;
@@ -243,6 +338,9 @@ impl App {
         if self.ui.tv.open {
             let cards = self.cards();
             let len = cards.len();
+            if len == 0 {
+                return Ok(());
+            }
             let step = self.columns();
             let i = self.ui.tv.cursor.min(len - 1);
             self.ui.tv.cursor = match key {
@@ -255,12 +353,8 @@ impl App {
                     if matches!(action, Action::Tv) {
                         self.exit_tv();
                         return Ok(());
-                    } else if matches!(action, Action::Exec(_)) {
-                        self.ui.tv.launching = Some(Instant::now());
-                    } else {
-                        self.ui.tv.open = false;
                     }
-                    self.execute(action)?;
+                    self.open_tv_app(action)?;
                     return Ok(());
                 }
                 _ => i,
@@ -306,9 +400,14 @@ impl App {
         let c = Canvas::new(r);
         let cards = self.cards();
         let columns = self.columns();
-        let count = columns * 2;
+        let rows = if self.ui.tv.dedicated && columns == 4 {
+            3
+        } else {
+            2
+        };
+        let count = columns * rows;
         let tv = &mut self.ui.tv;
-        tv.cursor = tv.cursor.min(cards.len() - 1);
+        tv.cursor = tv.cursor.min(cards.len().saturating_sub(1));
         tv.hits.clear();
         let page = tv.cursor / count;
         let scale = (r.h as f64 / 720.).min(r.w as f64 / (columns * 320) as f64);
@@ -316,7 +415,11 @@ impl App {
         let x = r.w / 19;
         let (w, h) = (r.w - 2 * x, r.h);
         let step = w / columns as i32;
-        let line = h * 32 / 100;
+        let line = if rows == 3 {
+            h * 26 / 100
+        } else {
+            h * 32 / 100
+        };
         let gap = px(20);
         let gradient = cairo_pattern_create_linear(0., 0., r.w as f64, r.h as f64);
         cairo_pattern_add_color_stop_rgb(gradient, 0., 0.07, 0.15, 0.2);
@@ -325,31 +428,30 @@ impl App {
         cairo_paint(c.cr);
         cairo_pattern_destroy(gradient);
         c.label(
-            if tv.launching.is_some_and(|t| t.elapsed().as_secs() < 8) {
-                "Открываю…"
-            } else {
-                "miniWM"
-            },
-            x,
-            h / 8,
-            w / 2,
-            px(30),
-            MINT,
-            false,
-        );
-        c.label(
             &self.ui.stats.clock,
             x + w - px(120),
-            h / 8,
+            if rows == 3 { h / 16 } else { h / 8 },
             px(100),
             px(26),
             TEXT,
             true,
         );
+        if cards.is_empty() {
+            c.label(
+                "Нет установленных приложений",
+                x,
+                h / 2,
+                w,
+                px(22),
+                MUTED,
+                true,
+            );
+        }
         for (j, card) in cards.iter().enumerate().skip(page * count).take(count) {
             let on = j == tv.cursor;
             let left = x + step * (j % columns) as i32;
-            let y = h * 22 / 100 + line * (j % count / columns) as i32;
+            let y =
+                h * (if rows == 3 { 12 } else { 22 }) / 100 + line * (j % count / columns) as i32;
             let (cw, ch) = (step - gap, line - gap);
             let accent = [MINT, LILAC, 0xffcb98, 0x92c9fc][j % 4];
             let base = 0x263040;
@@ -364,24 +466,86 @@ impl App {
                 if on { accent } else { base },
             );
 
-            c.label(
-                &card.icon,
-                left + pad,
-                y + pad + px(24),
-                px(68),
-                px(38),
-                if on { DARK } else { accent },
-                false,
-            );
-            c.label(
-                &card.title,
-                left + pad,
-                y + ch - px(42),
-                cw - 2 * pad,
-                px(23),
-                if on { DARK } else { TEXT },
-                false,
-            );
+            let label = if on { DARK } else { TEXT };
+            let cx = left + cw / 2;
+            let cy = y + (ch - px(38)) / 2;
+            if tv.dedicated {
+                if tv.icons.len() >= 128 && !tv.icons.contains_key(&card.icon) {
+                    tv.icons.clear();
+                }
+                let icon = tv
+                    .icons
+                    .entry(card.icon.clone())
+                    .or_insert_with(|| apps::Icon::find(&card.icon));
+                if let Some(icon) = icon {
+                    icon.paint(&c, cx, cy, px(94).min(ch / 2));
+                } else {
+                    let mark = if card.icon == "input-gaming" {
+                        "✚".into()
+                    } else {
+                        card.title
+                            .chars()
+                            .take(1)
+                            .collect::<String>()
+                            .to_uppercase()
+                    };
+                    c.pill(
+                        cx - px(40),
+                        cy - px(40),
+                        px(80),
+                        px(80),
+                        px(24),
+                        if on { DARK } else { accent },
+                    );
+                    c.label(
+                        &mark,
+                        cx - px(40),
+                        cy,
+                        px(80),
+                        px(40),
+                        if on { accent } else { DARK },
+                        true,
+                    );
+                }
+                c.label(
+                    &card.title,
+                    left + pad,
+                    y + ch - px(36),
+                    cw - 2 * pad,
+                    px(21),
+                    label,
+                    true,
+                );
+                if matches!(card.action, Action::FocusView(_)) {
+                    c.pill(
+                        cx - px(12),
+                        y + ch - px(13),
+                        px(24),
+                        px(4),
+                        px(2),
+                        if on { DARK } else { accent },
+                    );
+                }
+            } else {
+                c.label(
+                    &card.icon,
+                    left + pad,
+                    y + pad + px(24),
+                    px(68),
+                    px(38),
+                    if on { DARK } else { accent },
+                    false,
+                );
+                c.label(
+                    &card.title,
+                    left + pad,
+                    y + ch - px(42),
+                    cw - 2 * pad,
+                    px(23),
+                    label,
+                    false,
+                );
+            }
             tv.hits.push((Rect::new(r.x + left, r.y + y, cw, ch), j));
         }
         let pages = cards.len().div_ceil(count);
@@ -398,6 +562,7 @@ impl App {
                 );
             }
         }
+        self.paint_quick(&c);
         c.show(self.ui.modal);
     }
 }

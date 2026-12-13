@@ -1,8 +1,8 @@
 use crate::native::*;
 use std::{collections::HashMap, ffi::CString, path::PathBuf};
 pub const DEFAULTS: &str = include_str!("../miniwm.conf");
-pub const TV_KEYS: [&str; 10] = [
-    "home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit",
+pub const TV_KEYS: [&str; 12] = [
+    "home", "back", "left", "right", "up", "down", "ok", "play", "stop", "exit", "menu", "pair",
 ];
 pub const LAYOUTS: [&str; 5] = ["auto", "wide", "tall", "mono", "floating"];
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +196,7 @@ pub struct Config {
     pub bar: bool,
     pub hide_panels: bool,
     pub tv_commands: Vec<(String, String)>,
+    pub tv_pair: Option<String>,
     pub tv_apps: Vec<(String, String)>,
     pub shortcuts: Vec<(String, String)>,
     pub panels: Vec<Panel>,
@@ -250,6 +251,7 @@ impl Config {
             bar: false,
             hide_panels: false,
             tv_commands: vec![],
+            tv_pair: None,
             tv_apps: vec![],
             mode: Mode::Independent,
             shortcuts: vec![],
@@ -316,6 +318,7 @@ impl Config {
                         }
                         c.media_root = Some(path);
                     }
+                    "tv-pair" if !v.is_empty() => c.tv_pair = Some(v.to_owned()),
                     "tv-app" | "tv-command" => {
                         let items = if key == "tv-app" {
                             &mut c.tv_apps

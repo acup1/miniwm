@@ -40,6 +40,23 @@ nix flake check path:.
 плагинами GStreamer из Nix. Проверка flake запускает установленные программы
 на виртуальных выходах Wayland. На macOS для сборки нужен Linux-хост или ВМ.
 
+### Сеансы NixOS
+
+В [acup1/nixos-modules](https://github.com/acup1/nixos-modules/tree/main/WM-DE/miniwm)
+компонент `WM-DE/miniwm` добавляет сеанс Wayland в меню входа. Для телевизора
+выберите [TV](https://github.com/acup1/nixos-modules/tree/main/TV) и включите
+`components.TV.enabledPackages.miniwm = true;`. Тогда система автоматически
+войдёт в miniWM TV, а Plasma Bigscreen будет отключена. Настройки геймпада,
+плиток и команд приведены в [примере NixOS](https://github.com/acup1/nixos-modules/blob/main/WM-DE/README.md#miniwm).
+
+Чтобы подключить телефон, задайте `components.TV.miniwm.remoteInterface`
+и `components.TV.miniwm.remoteSubnet` для своей доверенной сети Wi-Fi.
+Нажмите центральную кнопку геймпада или `Super + Space` и выберите
+«QR-код пульта». Можно сразу нажать `Super + P`. Код виден одну минуту.
+Команда `miniwm-pair` по SSH от имени пользователя сеанса показывает код и ссылку.
+Сервер использует HTTP на порту 8791. Выход из сеанса отзывает ссылку.
+Для досрочного отключения выполните `systemctl --user stop miniwm-remote`.
+
 ## Сборка через Make
 
 Проверено в Debian 13 (trixie), Rust 1.85 и wlroots 0.18.2. Cargo скачивает пакет `serde_json` по Cargo.lock.
@@ -50,7 +67,7 @@ nix flake check path:.
 sudo apt install build-essential pkg-config rustc cargo bindgen ca-certificates libglib2.0-bin libclang-dev \
   libwlroots-0.18-dev libdrm-dev libpixman-1-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
   libvterm-dev libpango1.0-dev libgdk-pixbuf-2.0-dev fonts-dejavu-mono procps \
-  libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  libgstreamer-plugins-base1.0-dev librsvg2-common gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-alsa
 make
 make check
@@ -282,7 +299,20 @@ env = { XDG_RUNTIME_DIR = "/run/user/1000" }
 
 ## ТВ и пульт
 
-`Super + B` открывает ТВ-меню. Строка `startup tv` в конфиге открывает его
+Для отдельного сеанса используйте `miniwm --tv`. Главный экран показывает
+приложения из XDG, их иконки и часы. Плитки `tv-app` идут первыми. Если команда
+совпадает с системным приложением, закреплённая плитка заменяет его.
+Перечитать список можно через `miniwm ctl reload`. В этом режиме «Назад»
+возвращает к приложениям, повторное нажатие оставляет главный экран открытым.
+
+Кнопка Guide в центре геймпада, клавиша Menu и `miniwm ctl tv-key menu`
+открывают быстрое меню. В строке громкости влево и вправо регулируют уровень,
+OK переключает звук. На строке окна OK открывает его, вправо выбирает закрытие,
+а два нажатия OK подтверждают действие. Кнопка «Назад» закрывает меню.
+Строка `tv-pair exec miniwm-pair --screen` добавляет пункт «QR-код пульта»
+при наличии помощника из модуля TV. Для звука нужен `wpctl`.
+
+В обычном сеансе `Super + B` открывает ТВ-меню. Строка `startup tv` в конфиге открывает его
 сразу после входа. Стрелки выбирают плитку, Enter запускает её.
 Назад из приложения возвращает меню, повторное нажатие завершает ТВ-режим.
 С клавиатуры доступны Escape и аппаратная клавиша Back. Каждый обычный
@@ -303,7 +333,7 @@ tv-command Громче | wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+
 
 Установите нужные приложения отдельно. Для проверки без пульта используйте
 `miniwm ctl tv-key home`, затем `right`, `ok` и `back` в качестве аргумента
-`tv-key`. Полный набор включает также `left`, `up`, `down`, `play`, `stop`, `exit`.
+`tv-key`. Доступны также `menu`, `pair`, `left`, `up`, `down`, `play`, `stop`, `exit`.
 В открытом приложении команды воспроизведения и остановки передают Space и Esc.
 Реакция зависит от приложения.
 
@@ -451,7 +481,7 @@ docker run --rm --init -v "$PWD:/src:ro" debian:trixie-slim sh -ec '
     build-essential pkg-config rustc cargo bindgen ca-certificates libglib2.0-bin libclang-dev libwlroots-0.18-dev \
     libdrm-dev libpixman-1-dev libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libvterm-dev \
     libpango1.0-dev libgdk-pixbuf-2.0-dev fonts-dejavu-mono procps \
-    libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    libgstreamer-plugins-base1.0-dev librsvg2-common gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     gstreamer1.0-tools weston grim python3-pil xcursor-themes
   cp -R /src /tmp/build
   cd /tmp/build
