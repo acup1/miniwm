@@ -7,6 +7,8 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
+const PANEL_RADIUS: i32 = 34;
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     #[default]
@@ -129,7 +131,7 @@ impl Menu {
     unsafe fn paint_panel(&mut self, c: &Canvas, p: &Prefs, panel: Rect, s: f64, live: bool) {
         let Rect { x, y, w: pw, h: ph } = panel;
         let px = |n: i32| (n as f64 * s).round() as i32;
-        let radius = px(34);
+        let radius = px(PANEL_RADIUS);
         let preview = self.page == Wallpapers;
         let glass = p.glass && pw >= 2 && ph >= 2;
         // A client is already composited by wlroots below the overlay. Only
@@ -935,8 +937,8 @@ impl App {
         }
         if m.page == Qr {
             let size = px(432).min(w.min(h) * 3 / 4);
+            let side = size + 2 * px(28);
             if p.glass {
-                let side = size + 2 * px(28);
                 let panel = Rect::new((w - side) / 2, (h - side) / 2, side, side);
                 m.paint_panel(c, p, panel, s, live);
             } else {
@@ -949,13 +951,16 @@ impl App {
                 c.color(0x040917, 0.42);
                 cairo_paint(c.cr);
             }
-            // Keep the code and its quiet zone out of the refraction pass.
+            // Match the glass panel's proportions. Clip only the corners of
+            // the white margin and keep the modules sharp and undistorted.
             if let Some(code) = m.qr.as_mut() {
-                code.paint(
-                    c,
-                    Rect::new((w - size) / 2, (h - size) / 2, size, size),
-                    true,
-                );
+                let area = Rect::new((w - size) / 2, (h - size) / 2, size, size);
+                let radius = px(PANEL_RADIUS) * size / side.max(1);
+                cairo_save(c.cr);
+                c.rounded(area.x, area.y, size, size, radius);
+                cairo_clip(c.cr);
+                code.paint(c, area, true);
+                cairo_restore(c.cr);
             } else if m.error {
                 c.label(m.title(p), 0, h / 2, w, px(23), TEXT, true);
             }

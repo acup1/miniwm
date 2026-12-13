@@ -43,6 +43,26 @@ from PIL import Image
 import struct
 import subprocess as sp
 
+
+def check_pairing_code(wm, shot):
+    white = (255, 255, 255)
+    # 432 px square, centred at 640,360. The corners follow the panel's
+    # curvature while the straight sides and the quiet zone stay intact.
+    for x, dx in ((424, 1), (855, -1)):
+        for y, dy in ((144, 1), (575, -1)):
+            assert shot.getpixel((x + 4*dx, y + 4*dy)) != white
+            assert shot.getpixel((x + 12*dx, y + 12*dy)) == white
+        assert shot.getpixel((x, 360)) == white
+        assert shot.getpixel((x - dx, 360)) != white
+    for y, dy in ((144, 1), (575, -1)):
+        assert shot.getpixel((640, y)) == white
+        assert shot.getpixel((640, y - dy)) != white
+    path = wm.root / "code.png"
+    shot.save(path)
+    decoded = sp.check_output(["zbarimg", "-q", "--raw", path], text=True)
+    assert decoded.strip() == "https://example.invalid/test"
+
+
 session = Session("startup terminal\ntv-app Видео | exec weston-flower\ntv-pair exec qrencode -s 8 -m 5 -o - https://example.invalid/test\n", tv=True)
 apps = session.root / "share/applications"
 icons = session.root / "share/icons/hicolor/128x128/apps"
@@ -103,13 +123,7 @@ with session as wm:
         assert len(state()["windows"]) == 1
         assert "example.invalid" not in wm.ctl("state")
         shot = wm.capture().crop((0, 0, 1280, 720))
-        assert shot.getpixel((424, 144)) == (255, 255, 255)
-        assert shot.getpixel((855, 575)) == (255, 255, 255)
-        assert shot.getpixel((423, 144)) != (255, 255, 255)
-        assert shot.getpixel((856, 575)) != (255, 255, 255)
-        path = wm.root / "code.png"
-        shot.save(path)
-        assert sp.check_output(["zbarimg", "-q", "--raw", path], text=True).strip() == "https://example.invalid/test"
+        check_pairing_code(wm, shot)
         key("back")
         assert not state()["tv"]["quick"]
 
@@ -198,7 +212,5 @@ with session as wm:
         rim = sum(frame.getpixel((x, 115)))
         outside = sum(frame.getpixel((x, 114)))
         assert rim > outside + 40, (x, rim, outside)
-    path = wm.root / "glass-qr.png"
-    frame.save(path)
-    assert sp.check_output(["zbarimg", "-q", "--raw", path], text=True).strip() == "https://example.invalid/test"
-    print("Liquid Glass top rim on Guide, Running apps and scannable pairing code: ok")
+    check_pairing_code(wm, frame)
+    print("Liquid Glass top rim on Guide, Running apps and rounded scannable pairing code: ok")
